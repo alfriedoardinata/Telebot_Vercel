@@ -43,6 +43,18 @@ import { handleAdminStateInput, registerAdminHandlers, showAdminPanel } from "./
 
 const bot = new Bot(BOT_TOKEN);
 
+bot.catch(async (err) => {
+  console.error("Grammy unhandled error:", err.error);
+  try {
+    if (err.ctx.from && isAdmin(err.ctx.from.id)) {
+      const msg = err.error instanceof Error ? err.error.message : String(err.error);
+      await err.ctx.reply(`❌ <b>Terjadi error:</b> <code>${escapeHtml(msg)}</code>`, {
+        parse_mode: "HTML",
+      });
+    }
+  } catch {}
+});
+
 // ==================== HELPER VIEWS ====================
 async function showMainMenu(ctx: Context, edit = false): Promise<void> {
   if (!ctx.from) return;

@@ -15,17 +15,18 @@ import {
 function buildAdminPanelKeyboard(): InlineKeyboard {
   return new InlineKeyboard()
     .text("➕ Tambah Produk", "adm_add_prod").success()
-    .text("📦 Tambah Stok", "adm_add_stock_list").primary()
-    .row()
     .text("✏️ Edit Produk", "adm_edit_prod_list").primary()
+    .row()
+    .text("📦 Tambah Stok", "adm_add_stock_list").primary()
+    .text("📉 Kurangi / Hapus Stok", "adm_del_stock_list").danger()
+    .row()
     .text("🗑️ Hapus Produk", "adm_del_prod_list").danger()
-    .row()
     .text("💳 Tambah Saldo User", "adm_add_saldo").success()
+    .row()
     .text("📢 Broadcast", "adm_broadcast").primary()
-    .row()
     .text("📋 Daftar Produk", "adm_list_prod")
-    .text("🔄 Segarkan", "adm_panel")
     .row()
+    .text("🔄 Segarkan", "adm_panel")
     .text("🏠 Menu Utama", "menu_start");
 }
 
@@ -84,7 +85,7 @@ export async function showAdminPanel(ctx: Context, edit = false): Promise<void> 
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `⚠️ <b>Perlu Restock (≤ 3):</b>\n${lowStockText}\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
-    "<i>Command cepat:</i> <code>/tambahproduk</code>, <code>/tambahstok</code>, <code>/setstok</code>, <code>/hapusproduk</code>, <code>/addsaldo</code>";
+    "<i>Command cepat:</i> <code>/tambahproduk</code>, <code>/tambahstok</code>, <code>/kurangstok</code>, <code>/hapusstok</code>, <code>/setstok</code>, <code>/hapusproduk</code>, <code>/addsaldo</code>";
 
   if (edit) {
     try {
@@ -160,25 +161,186 @@ async function downloadTelegramTextFile(fileId: string, bot: Bot): Promise<strin
   return await res.text();
 }
 
+async function reduceProductStock(
+  productId: number,
+  qty: number
+): Promise<{ removed: number; remaining: number }> {
+  const product = await getProductById(productId);
+  if (!product || !product.is_active) throw new Error("Produk tidak ditemukan.");
+
+  if (product.delivery_type === "MANUAL") {
+    const removed = Math.min(product.stock, qty);
+    const remaining = Math.max(0, product.stock - qty);
+    await supabase.from("products").update({ stock: remaining }).eq("id", product.id);
+    return { removed, remaining };
+  }
+
+  const { data: items, error: selErr } = await supabase
+    .from("product_stocks")
+    .select("id")
+    .eq("product_id", product.id)
+    .eq("is_used", false)
+    .order("id", { ascending: false })
+    .limit(qty);
+
+  if (selErr) throw new Error(`Gagal mengambil stok: ${selErr.message}`);
+  if (!items || items.length === 0) {
+    const remaining = await syncProductStock(product.id);
+    return { removed: 0, remaining };
+  }
+
+  const ids = items.map((i: any) => i.id);
+  const { error: delErr } = await supabase.from("product_stocks").delete().in("id", ids);
+  if (delErr) throw new Error(`Gagal menghapus stok: ${delErr.message}`);
+
+  const remaining = await syncProductStock(product.id);
+  return { removed: ids.length, remaining };
+}
+
+async function deleteStockByKeyword(
+  productId: number,
+  keyword: string
+): Promise<{ removed: number; remaining: number }> {
+  const { data: matched, error: selErr } = await supabase
+    .from("product_stocks")
+    .select("id")
+    .eq("product_id", productId)
+    .eq("is_used", false)
+    .ilike("account_data", `%${keyword}%`);
+
+  if (selErr) throw new Error(`Gagal mencari stok: ${selErr.message}`);
+  if (!matched || matched.length === 0) {
+    const remaining = await syncProductStock(productId);
+    return { removed: 0, remaining };
+  }
+
+  const ids = matched.map((i: any) => i.id);
+  const { error: delErr } = await supabase.from("product_stocks").delete().in("id", ids);
+  if (delErr) throw new Error(`Gagal menghapus stok: ${delErr.message}`);
+
+  const remaining = await syncProductStock(productId);
+  return { removed: ids.length, remaining };
+}
+
+async function clearAllProductStock(productId: number): Promise<{ removed: number }> {
+  const product = await getProductById(productId);
+  if (!product || !product.is_active) throw new Error("Produk tidak ditemukan.");
+
+  if (product.delivery_type === "MANUAL") {
+    const prev = product.stock;
+    await supabase.from("products").update({ stock: 0 }).eq("id", product.id);
+    return { removed: prev };
+  }
+
+  const { data: deleted, error } = await supabase
+    .from("product_stocks")
+    .delete()
+    .eq("product_id", product.id)
+    .eq("is_used", false)
+    .select("id");
+
+  if (error) throw new Error(`Gagal mengosongkan stok: ${error.message}`);
+  await supabase.from("products").update({ stock: 0 }).eq("id", product.id);
+  return { removed: deleted?.length || 0 };
+}
+
+async function showReduceStockOptions(ctx: Context, productId: number, edit = true): Promise<void> {
+  const product = await getProductById(productId);
+  if (!product || !product.is_active) {
+    await ctx.reply("⚠️ Produk tidak ditemukan.");
+    return;
+  }
+
+  const kb = new InlineKeyboard();
+  if (product.stock > 0) {
+    kb.text("➖ Kurangi Jumlah Stok", `adm_reduce_qty_${product.id}`).primary().row();
+    if (product.delivery_type === "AUTO_TXT") {
+      kb.text("🔍 Hapus Stok via Kata Kunci", `adm_del_stock_kw_${product.id}`).primary().row();
+    }
+    kb.text("🧹 Kosongkan Semua Stok (Jadi 0)", `adm_clear_stock_confirm_${product.id}`).danger().row();
+  }
+  kb.text("🔙 Pilih Produk Lain", "adm_del_stock_list")
+    .text("⚙️ Panel Admin", "adm_panel");
+
+  const text =
+    `📉 <b>KELOLA / HAPUS STOK: ${escapeHtml(product.name)}</b>\n` +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    `🆔 <b>ID Produk:</b> #${product.id}\n` +
+    `📊 <b>Stok Tersedia Saat Ini:</b> <b>${product.stock} item</b>\n` +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    (product.stock > 0
+      ? "Pilih tindakan pengurangan/penghapusan stok (nama produk tetap aman di katalog):"
+      : "ℹ️ Stok produk ini sudah <b>0 (HABIS)</b>.");
+
+  if (edit) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
+      return;
+    } catch {}
+  }
+  await ctx.reply(text, { parse_mode: "HTML", reply_markup: kb });
+}
+
+async function showClearStockConfirm(ctx: Context, productId: number, edit = true): Promise<void> {
+  const product = await getProductById(productId);
+  if (!product || !product.is_active) {
+    await ctx.reply("⚠️ Produk tidak ditemukan.");
+    return;
+  }
+
+  const kb = new InlineKeyboard()
+    .text("🧹 Ya, Kosongkan Semua Stok", `adm_clear_stock_exec_${product.id}`).danger()
+    .row()
+    .text("🔙 Batal", `adm_del_stock_prod_${product.id}`);
+
+  const text =
+    "⚠️ <b>KONFIRMASI KOSONGKAN STOK</b>\n" +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    `📦 <b>Produk:</b> ${escapeHtml(product.name)} (#${product.id})\n` +
+    `📊 <b>Stok yang Akan Dihapus:</b> <b>${product.stock} item</b>\n` +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    "Semua stok yang belum terjual akan dihapus dan stok menjadi <b>0 [HABIS]</b>.\n" +
+    "Nama produk tetap ada di katalog. Yakin lanjutkan?";
+
+  if (edit) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
+      return;
+    } catch {}
+  }
+  await ctx.reply(text, { parse_mode: "HTML", reply_markup: kb });
+}
+
 async function executeAddUserBalance(
   bot: Bot,
   ctx: Context,
   targetUserId: number,
   amount: number,
   note: string
-): Promise<void> {
+): Promise<boolean> {
   if (!Number.isSafeInteger(targetUserId) || targetUserId <= 0) {
     await ctx.reply("⚠️ ID Telegram tidak valid.");
-    return;
+    return false;
   }
   if (!Number.isSafeInteger(amount) || amount <= 0) {
     await ctx.reply("⚠️ Nominal saldo harus angka lebih dari 0.");
-    return;
+    return false;
   }
 
   const invoice = `ADMIN-${targetUserId}-${Date.now()}`;
   const finalNote = note.trim() || "Penambahan saldo manual oleh Admin";
-  const newBalance = await adminAddUserBalance(targetUserId, amount, "ADMIN_MANUAL", finalNote, invoice);
+
+  let newBalance: number;
+  try {
+    newBalance = await adminAddUserBalance(targetUserId, amount, "ADMIN_MANUAL", finalNote, invoice);
+  } catch (err: any) {
+    console.error("executeAddUserBalance error:", err);
+    await ctx.reply(
+      `❌ <b>Gagal menambahkan saldo!</b>\nPenyebab: <code>${escapeHtml(err?.message || String(err))}</code>`,
+      { parse_mode: "HTML" }
+    );
+    return false;
+  }
 
   let notifiedUser = true;
   try {
@@ -211,6 +373,7 @@ async function executeAddUserBalance(
       `📨 <b>Notif ke User:</b> ${notifiedUser ? "Terkirim ✅" : "Gagal (user belum chat bot) ⚠️"}`,
     { parse_mode: "HTML", reply_markup: kb }
   );
+  return true;
 }
 
 async function showEditProductDetail(ctx: Context, productId: number, edit = true): Promise<void> {
@@ -527,8 +690,99 @@ export async function handleAdminStateInput(
         return true;
       }
 
-      await clearUserState(ctx.from.id);
-      await executeAddUserBalance(bot, ctx, targetUserId, amount, note);
+      const ok = await executeAddUserBalance(bot, ctx, targetUserId, amount, note);
+      if (ok) {
+        await clearUserState(ctx.from.id);
+      }
+      return true;
+    }
+
+    case "ADM_REDUCE_STOCK_QTY": {
+      const productId = Number(userState.payload?.product_id);
+      const product = await getProductById(productId);
+      if (!product || !product.is_active) {
+        await clearUserState(ctx.from.id);
+        await ctx.reply("⚠️ Produk tidak ditemukan.");
+        return true;
+      }
+
+      const qty = Number(text.replace(/[^\d]/g, ""));
+      if (!Number.isSafeInteger(qty) || qty <= 0) {
+        await ctx.reply("⚠️ Masukkan angka jumlah stok yang ingin dikurangi (contoh: <code>5</code>).", {
+          parse_mode: "HTML",
+          reply_markup: cancelKb,
+        });
+        return true;
+      }
+
+      try {
+        const { removed, remaining } = await reduceProductStock(product.id, qty);
+        await clearUserState(ctx.from.id);
+
+        const kb = new InlineKeyboard()
+          .text("📉 Kelola Stok Ini Lagi", `adm_del_stock_prod_${product.id}`).primary()
+          .row()
+          .text("⚙️ Panel Admin", "adm_panel");
+
+        await ctx.reply(
+          "✅ <b>STOK BERHASIL DIKURANGI!</b>\n" +
+            "━━━━━━━━━━━━━━━━━━━━━━\n" +
+            `📦 <b>Produk:</b> ${escapeHtml(product.name)} (#${product.id})\n` +
+            `➖ <b>Stok Dihapus:</b> ${removed} item\n` +
+            `📊 <b>Sisa Stok Sekarang:</b> <b>${remaining} item</b>`,
+          { parse_mode: "HTML", reply_markup: kb }
+        );
+      } catch (err: any) {
+        await ctx.reply(`❌ Gagal mengurangi stok: ${escapeHtml(err.message)}`, {
+          parse_mode: "HTML",
+          reply_markup: cancelKb,
+        });
+      }
+      return true;
+    }
+
+    case "ADM_DEL_STOCK_KEYWORD": {
+      const productId = Number(userState.payload?.product_id);
+      const product = await getProductById(productId);
+      if (!product || !product.is_active) {
+        await clearUserState(ctx.from.id);
+        await ctx.reply("⚠️ Produk tidak ditemukan.");
+        return true;
+      }
+
+      if (!text || text.length < 2) {
+        await ctx.reply("⚠️ Masukkan minimal 2 karakter kata kunci (contoh: email atau potongan teks stok).", {
+          reply_markup: cancelKb,
+        });
+        return true;
+      }
+
+      try {
+        const { removed, remaining } = await deleteStockByKeyword(product.id, text);
+        await clearUserState(ctx.from.id);
+
+        const kb = new InlineKeyboard()
+          .text("🔍 Hapus Kata Kunci Lain", `adm_del_stock_kw_${product.id}`).primary()
+          .row()
+          .text("⚙️ Panel Admin", "adm_panel");
+
+        await ctx.reply(
+          removed > 0
+            ? "✅ <b>STOK COCOK BERHASIL DIHAPUS!</b>\n" +
+                "━━━━━━━━━━━━━━━━━━━━━━\n" +
+                `📦 <b>Produk:</b> ${escapeHtml(product.name)} (#${product.id})\n` +
+                `🔍 <b>Kata Kunci:</b> <code>${escapeHtml(text)}</code>\n` +
+                `🗑️ <b>Jumlah Dihapus:</b> ${removed} item\n` +
+                `📊 <b>Sisa Stok Sekarang:</b> <b>${remaining} item</b>`
+            : `ℹ️ Tidak ditemukan stok belum terjual di <b>${escapeHtml(product.name)}</b> yang mengandung <code>${escapeHtml(text)}</code>.`,
+          { parse_mode: "HTML", reply_markup: kb }
+        );
+      } catch (err: any) {
+        await ctx.reply(`❌ Gagal menghapus stok: ${escapeHtml(err.message)}`, {
+          parse_mode: "HTML",
+          reply_markup: cancelKb,
+        });
+      }
       return true;
     }
 
@@ -647,6 +901,45 @@ export function registerAdminHandlers(bot: Bot): void {
     await ctx.reply(`✅ Stok <b>${escapeHtml(product.name)}</b> diatur menjadi <b>${qty} item</b>.`, {
       parse_mode: "HTML",
     });
+  });
+
+  bot.command("kurangstok", async (ctx) => {
+    if (!isAdmin(ctx.from?.id)) return ctx.reply("⛔ Akses ditolak.");
+    const args = (ctx.match || "").trim().split(/\s+/);
+    const productId = Number(args[0]);
+    const qty = Number(args[1]);
+    if (!Number.isSafeInteger(productId) || !Number.isSafeInteger(qty) || qty <= 0) {
+      return ctx.reply(
+        "📉 <b>FORMAT KURANGI STOK CEPAT</b>\n\n" +
+          "<code>/kurangstok &lt;ID_Produk&gt; &lt;Jumlah&gt;</code>\n" +
+          "Contoh: <code>/kurangstok 4 5</code>",
+        { parse_mode: "HTML" }
+      );
+    }
+    try {
+      const product = await getProductById(productId);
+      if (!product || !product.is_active) return ctx.reply("⚠️ Produk tidak ditemukan.");
+      const { removed, remaining } = await reduceProductStock(product.id, qty);
+      await ctx.reply(
+        `✅ Berhasil mengurangi <b>${removed} stok</b> dari <b>${escapeHtml(product.name)}</b>.\n📊 Sisa stok sekarang: <b>${remaining} item</b>.`,
+        { parse_mode: "HTML" }
+      );
+    } catch (err: any) {
+      await ctx.reply(`❌ Gagal: ${escapeHtml(err.message)}`, { parse_mode: "HTML" });
+    }
+  });
+
+  bot.command("hapusstok", async (ctx) => {
+    if (!isAdmin(ctx.from?.id)) return ctx.reply("⛔ Akses ditolak.");
+    const productId = Number((ctx.match || "").trim());
+    if (!Number.isSafeInteger(productId) || productId <= 0) {
+      return ctx.reply(
+        "🧹 <b>FORMAT KOSONGKAN STOK</b>\n\n" +
+          "<code>/hapusstok &lt;ID_Produk&gt;</code> atau buka <b>⚙️ Panel Admin → 📉 Kurangi / Hapus Stok</b>.",
+        { parse_mode: "HTML" }
+      );
+    }
+    await showClearStockConfirm(ctx, productId, false);
   });
 
   bot.command("hapusproduk", async (ctx) => {
@@ -857,6 +1150,119 @@ export function registerAdminHandlers(bot: Bot): void {
         "1. <b>Paste teks langsung</b> (1 baris = 1 item akun/cookie)\n" +
         "2. <b>Upload file .txt</b> langsung ke chat ini\n\n" +
         "<i>Stok akan langsung tersimpan ke database dan angka katalog otomatis ter-update!</i>",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  // --- Kurangi / Hapus Stok ---
+  bot.callbackQuery("adm_del_stock_list", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    const products = await getActiveProducts();
+    const kb = new InlineKeyboard();
+    for (const p of products) {
+      const badge = p.delivery_type === "MANUAL" ? "🤝" : "📄";
+      const label = `${badge} #${p.id} ${p.name} (Stok: ${p.stock})`;
+      if (p.stock > 0) {
+        kb.text(label, `adm_del_stock_prod_${p.id}`).primary().row();
+      } else {
+        kb.text(`${label} [HABIS]`, `adm_del_stock_prod_${p.id}`).row();
+      }
+    }
+    kb.text("🔙 Kembali ke Panel", "adm_panel");
+
+    await ctx.editMessageText(
+      "📉 <b>KURANGI / HAPUS STOK PRODUK</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "Pilih produk yang ingin dikurangi atau dikosongkan stoknya:",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery(/^adm_del_stock_prod_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    await showReduceStockOptions(ctx, Number(ctx.match[1]), true);
+  });
+
+  bot.callbackQuery(/^adm_reduce_qty_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    const productId = Number(ctx.match[1]);
+    const product = await getProductById(productId);
+    if (!product || !product.is_active) {
+      return ctx.answerCallbackQuery({ text: "Produk tidak ditemukan.", show_alert: true });
+    }
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    await setUserState(ctx.from.id, "ADM_REDUCE_STOCK_QTY", { product_id: product.id });
+    const kb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
+    await ctx.editMessageText(
+      `➖ <b>KURANGI STOK: ${escapeHtml(product.name)}</b>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `📊 <b>Stok Saat Ini:</b> ${product.stock} item\n\n` +
+        "Ketik jumlah stok yang ingin dikurangi/dihapus (contoh: <code>5</code>):\n" +
+        "<i>Sistem akan menghapus item stok terbaru yang belum terjual dan otomatis menyinkronkan jumlah stok.</i>",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery(/^adm_del_stock_kw_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    const productId = Number(ctx.match[1]);
+    const product = await getProductById(productId);
+    if (!product || !product.is_active) {
+      return ctx.answerCallbackQuery({ text: "Produk tidak ditemukan.", show_alert: true });
+    }
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    await setUserState(ctx.from.id, "ADM_DEL_STOCK_KEYWORD", { product_id: product.id });
+    const kb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
+    await ctx.editMessageText(
+      `🔍 <b>HAPUS STOK VIA KATA KUNCI: ${escapeHtml(product.name)}</b>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "Ketik potongan teks / email / username yang ada pada baris stok yang ingin dihapus.\n\n" +
+        "<i>Semua baris stok belum terjual yang cocok akan langsung dihapus & jumlah stok otomatis diperbarui.</i>",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery(/^adm_clear_stock_confirm_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    await showClearStockConfirm(ctx, Number(ctx.match[1]), true);
+  });
+
+  bot.callbackQuery(/^adm_clear_stock_exec_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    const productId = Number(ctx.match[1]);
+    const product = await getProductById(productId);
+    if (!product || !product.is_active) {
+      return ctx.answerCallbackQuery({ text: "Produk tidak ditemukan.", show_alert: true });
+    }
+    try {
+      await ctx.answerCallbackQuery({ text: "Mengosongkan stok..." });
+    } catch {}
+
+    const { removed } = await clearAllProductStock(product.id);
+    const kb = new InlineKeyboard()
+      .text("📦 Isi Stok Lagi", `adm_stock_prod_${product.id}`).success()
+      .row()
+      .text("📉 Kelola Stok Lain", "adm_del_stock_list").primary()
+      .text("⚙️ Panel Admin", "adm_panel");
+
+    await ctx.editMessageText(
+      `✅ <b>Semua stok "${escapeHtml(product.name)}" berhasil dikosongkan!</b>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `🗑️ <b>Dihapus:</b> ${removed} item\n` +
+        `📊 <b>Stok Sekarang:</b> <b>0 item [HABIS]</b>`,
       { parse_mode: "HTML", reply_markup: kb }
     );
   });

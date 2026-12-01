@@ -115,7 +115,7 @@ export async function setUserState(
   state: string,
   payload: Record<string, any> = {}
 ): Promise<void> {
-  await supabase.from("user_states").upsert(
+  const { error } = await supabase.from("user_states").upsert(
     {
       user_id: userId,
       state,
@@ -124,15 +124,22 @@ export async function setUserState(
     },
     { onConflict: "user_id" }
   );
+  if (error) {
+    console.error("setUserState error:", error);
+  }
 }
 
 export async function getUserState(userId: number): Promise<UserState | null> {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("user_states")
     .select("user_id, state, payload")
     .eq("user_id", userId)
     .maybeSingle();
 
+  if (error) {
+    console.error("getUserState error:", error);
+    return null;
+  }
   if (!data) return null;
   return {
     user_id: Number(data.user_id),
@@ -171,13 +178,46 @@ export async function confirmTopupAndCredit(
     p_topup_id: topupId,
     p_user_id: userId,
   });
-  if (error) throw new Error(`RPC confirm_topup_and_credit gagal: ${error.message}`);
-  const row = Array.isArray(data) ? data[0] : data;
-  return {
-    credited: Boolean(row?.credited),
-    addedAmount: Number(row?.added_amount || 0),
-    newBalance: Number(row?.new_balance || 0),
-  };
+  if (!error) {
+    const row = Array.isArray(data) ? data[0] : data;
+    return {
+      credited: Boolean(row?.credited),
+      addedAmount: Number(row?.added_amount || 0),
+      newBalance: Number(row?.new_balance || 0),
+    };
+  }
+
+  console.error("RPC confirm_topup_and_credit fallback triggered:", error.message);
+
+  // Fallback atomic conditional update
+  const { data: updatedTopup } = await supabase
+    .from("topups")
+    .update({ status: "PAID", paid_at: new Date().toISOString() })
+    .eq("id", topupId)
+    .eq("user_id", userId)
+    .eq("status", "PENDING")
+    .select("amount")
+    .maybeSingle();
+
+  if (!updatedTopup) {
+    const bal = await getUserBalance(userId);
+    return { credited: false, addedAmount: 0, newBalance: bal };
+  }
+
+  const addedAmount = Number(updatedTopup.amount || 0);
+  const currentBal = await getUserBalance(userId);
+  const newBalance = currentBal + addedAmount;
+
+  await supabase.from("users").upsert(
+    {
+      user_id: userId,
+      balance: newBalance,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "user_id" }
+  );
+
+  return { credited: true, addedAmount, newBalance };
 }
 
 export async function adminAddUserBalance(
@@ -194,9 +234,54 @@ export async function adminAddUserBalance(
     p_note: note,
     p_invoice: invoice,
   });
-  if (error) throw new Error(`RPC admin_add_user_balance gagal: ${error.message}`);
-  const row = Array.isArray(data) ? data[0] : data;
-  return Number(row?.new_balance || 0);
+
+  if (!error) {
+    const row = Array.isArray(data) ? data[0] : data;
+    return Number(row?.new_balance || 0);
+  }
+
+  console.error("RPC admin_add_user_balance fallback triggered:", error.message);
+
+  // Fallback langsung jika RPC belum dibuat / gagal schema cache
+  const { data: existingUser } = await supabase
+    .from("users")
+    .select("balance")
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  const currentBalance = Number(existingUser?.balance || 0);
+  const newBalance = currentBalance + amount;
+
+  const { error: upsertErr } = await supabase.from("users").upsert(
+    {
+      user_id: userId,
+      balance: newBalance,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "user_id" }
+  );
+
+  if (upsertErr) {
+    throw new Error(`Gagal update saldo user: ${upsertErr.message}`);
+  }
+
+  // Catat log ke topups (jangan gagalkan penambahan saldo jika log error)
+  const { error: topupErr } = await supabase.from("topups").insert({
+    invoice,
+    user_id: userId,
+    amount,
+    total_amount: amount,
+    payment_id: null,
+    source,
+    note,
+    status: "PAID",
+    paid_at: new Date().toISOString(),
+  });
+  if (topupErr) {
+    console.error("Insert audit topup fallback error:", topupErr.message);
+  }
+
+  return newBalance;
 }
 
 export async function deductUserBalance(
@@ -207,18 +292,53 @@ export async function deductUserBalance(
     p_user_id: userId,
     p_amount: amount,
   });
-  if (error) throw new Error(`RPC deduct_user_balance gagal: ${error.message}`);
-  const row = Array.isArray(data) ? data[0] : data;
-  return {
-    success: Boolean(row?.success),
-    newBalance: Number(row?.new_balance || 0),
-  };
+  if (!error) {
+    const row = Array.isArray(data) ? data[0] : data;
+    return {
+      success: Boolean(row?.success),
+      newBalance: Number(row?.new_balance || 0),
+    };
+  }
+
+  console.error("RPC deduct_user_balance fallback triggered:", error.message);
+
+  const currentBal = await getUserBalance(userId);
+  if (amount <= 0 || currentBal < amount) {
+    return { success: false, newBalance: currentBal };
+  }
+
+  const nextBal = currentBal - amount;
+  const { data: updated } = await supabase
+    .from("users")
+    .update({ balance: nextBal, updated_at: new Date().toISOString() })
+    .eq("user_id", userId)
+    .eq("balance", currentBal)
+    .select("balance")
+    .maybeSingle();
+
+  if (!updated) {
+    const freshBal = await getUserBalance(userId);
+    return { success: false, newBalance: freshBal };
+  }
+  return { success: true, newBalance: Number(updated.balance) };
 }
 
 export async function claimTransactionPaid(trxId: number): Promise<boolean> {
   const { data, error } = await supabase.rpc("claim_transaction_paid", {
     p_trx_id: trxId,
   });
-  if (error) throw new Error(`RPC claim_transaction_paid gagal: ${error.message}`);
-  return Boolean(data);
+  if (!error) {
+    return Boolean(data);
+  }
+
+  console.error("RPC claim_transaction_paid fallback triggered:", error.message);
+  const { data: updated } = await supabase
+    .from("transactions")
+    .update({ status: "SELESAI", paid_at: new Date().toISOString() })
+    .eq("id", trxId)
+    .eq("status", "MENUNGGU_PEMBAYARAN")
+    .select("id")
+    .maybeSingle();
+
+  return Boolean(updated);
 }

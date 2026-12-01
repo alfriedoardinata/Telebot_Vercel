@@ -71,7 +71,6 @@ export function buildAdminContactText(userId: number): string {
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     "Hubungi admin untuk:\n" +
     "• Kendala pembayaran / topup saldo\n" +
-    "• Klaim produk manual (Slot Tumbal)\n" +
     "• Klaim garansi atau pemesanan jumlah besar\n\n" +
     "💡 <i>Sertakan ID Telegram Anda di atas agar admin bisa memproses lebih cepat.</i>"
   );
