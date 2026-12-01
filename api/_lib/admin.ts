@@ -793,18 +793,40 @@ export async function handleAdminStateInput(
         });
         return true;
       }
-      await setUserState(ctx.from.id, "ADM_BROADCAST_CONFIRM", { message: text });
+
+      const { count: totalUsers } = await supabase
+        .from("users")
+        .select("*", { count: "exact", head: true })
+        .gt("user_id", 0);
+
+      const targetCount = totalUsers || 0;
+      await setUserState(ctx.from.id, "ADM_BROADCAST_CONFIRM", {
+        message: text,
+        last_user_id: 0,
+        total_target: targetCount,
+        total_sent: 0,
+        total_failed: 0,
+        total_processed: 0,
+      });
+
       const kb = new InlineKeyboard()
         .text("🚀 Kirim ke Semua User", "adm_bc_send").success()
         .row()
         .text("❌ Batal", "adm_cancel_state").danger();
+
+      const infoBatch =
+        targetCount > 800
+          ? `\nℹ️ <i>Karena target &gt; 800 user, pengiriman akan dibagi aman per 800 user per tahap.</i>\n`
+          : "\n";
 
       await ctx.reply(
         "📢 <b>PRATINJAU BROADCAST</b>\n" +
           "━━━━━━━━━━━━━━━━━━━━━━\n" +
           `${escapeHtml(text)}\n` +
           "━━━━━━━━━━━━━━━━━━━━━━\n" +
-          "Yakin ingin mengirim pengumuman ini ke seluruh pengguna bot?",
+          `👥 <b>Target Penerima:</b> ${targetCount.toLocaleString("id-ID")} pengguna` +
+          infoBatch +
+          "Yakin ingin mengirim pengumuman ini?",
         { parse_mode: "HTML", reply_markup: kb }
       );
       return true;
@@ -1443,7 +1465,164 @@ export function registerAdminHandlers(bot: Bot): void {
     );
   });
 
-  // --- Broadcast ---
+  // --- Broadcast Hybrid (<= 800 langsung 1x klik, > 800 kursor batch per 800 user) ---
+  const BROADCAST_CHUNK_LIMIT = 800;
+  const BROADCAST_CONCURRENCY = 25;
+  const BROADCAST_BATCH_INTERVAL_MS = 1050;
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function sendBroadcastMessageSafe(uid: number, htmlText: string): Promise<boolean> {
+    try {
+      await bot.api.sendMessage(uid, htmlText, { parse_mode: "HTML" });
+      return true;
+    } catch (err: any) {
+      // Auto-retry 1x jika terkena rate-limit Telegram (429 Too Many Requests)
+      const retryAfter = Number(err?.parameters?.retry_after || 0);
+      if (retryAfter > 0 && retryAfter <= 10) {
+        await sleep((retryAfter + 0.5) * 1000);
+        try {
+          await bot.api.sendMessage(uid, htmlText, { parse_mode: "HTML" });
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+  }
+
+  async function executeBroadcastChunk(ctx: Context, expectedState: "ADM_BROADCAST_CONFIRM" | "ADM_BROADCAST_NEXT") {
+    if (!ctx.from || !isAdmin(ctx.from.id)) {
+      return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    }
+
+    // Kunci atomik state agar klik ganda / retry webhook tidak kirim dobel
+    const { data: locked } = await supabase
+      .from("user_states")
+      .update({ state: "ADM_BROADCAST_RUNNING", updated_at: new Date().toISOString() })
+      .eq("user_id", ctx.from.id)
+      .eq("state", expectedState)
+      .select("payload")
+      .maybeSingle();
+
+    if (!locked || !locked.payload?.message) {
+      return ctx.answerCallbackQuery({
+        text: "Sesi broadcast sudah berjalan atau berakhir.",
+        show_alert: true,
+      });
+    }
+
+    const payload = locked.payload as Record<string, any>;
+    const message = String(payload.message);
+    const lastUserId = Number(payload.last_user_id || 0);
+    const totalTarget = Number(payload.total_target || 0);
+    let totalSent = Number(payload.total_sent || 0);
+    let totalFailed = Number(payload.total_failed || 0);
+    let totalProcessed = Number(payload.total_processed || 0);
+
+    try {
+      await ctx.answerCallbackQuery({ text: "🚀 Mengirim broadcast..." });
+    } catch {}
+
+    try {
+      await ctx.editMessageText(
+        "🚀 <b>Sedang mengirim broadcast...</b>\n" +
+          `📊 Progress sebelumnya: ${totalProcessed.toLocaleString("id-ID")} / ${totalTarget.toLocaleString("id-ID")} user.\n` +
+          "<i>Mohon tunggu sebentar, jangan tekan tombol lain dulu...</i>",
+        { parse_mode: "HTML" }
+      );
+    } catch {}
+
+    const { data: users } = await supabase
+      .from("users")
+      .select("user_id")
+      .gt("user_id", lastUserId)
+      .order("user_id", { ascending: true })
+      .limit(BROADCAST_CHUNK_LIMIT);
+
+    const ids = (users || []).map((u: any) => Number(u.user_id)).filter((id) => id > 0);
+
+    const formatted =
+      "📢 <b>PENGUMUMAN TOKO TUMBAL</b>\n" +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `${escapeHtml(message)}\n` +
+      "━━━━━━━━━━━━━━━━━━━━━━";
+
+    let chunkSent = 0;
+    let chunkFailed = 0;
+
+    for (let i = 0; i < ids.length; i += BROADCAST_CONCURRENCY) {
+      const batchStart = Date.now();
+      const batch = ids.slice(i, i + BROADCAST_CONCURRENCY);
+      const results = await Promise.all(batch.map((uid) => sendBroadcastMessageSafe(uid, formatted)));
+      for (const ok of results) {
+        if (ok) chunkSent++;
+        else chunkFailed++;
+      }
+
+      // Jeda aman ~1 detik antar batch 25 user agar sesuai batas 30 pesan/detik Telegram
+      if (i + BROADCAST_CONCURRENCY < ids.length) {
+        const elapsed = Date.now() - batchStart;
+        const waitMs = BROADCAST_BATCH_INTERVAL_MS - elapsed;
+        if (waitMs > 0) await sleep(waitMs);
+      }
+    }
+
+    const newLastUserId = ids.length > 0 ? ids[ids.length - 1] : lastUserId;
+    totalSent += chunkSent;
+    totalFailed += chunkFailed;
+    totalProcessed += ids.length;
+
+    const { count: remainingCount } = await supabase
+      .from("users")
+      .select("*", { count: "exact", head: true })
+      .gt("user_id", newLastUserId);
+
+    const remaining = remainingCount || 0;
+
+    if (remaining > 0 && ids.length > 0) {
+      await setUserState(ctx.from.id, "ADM_BROADCAST_NEXT", {
+        message,
+        last_user_id: newLastUserId,
+        total_target: Math.max(totalTarget, totalProcessed + remaining),
+        total_sent: totalSent,
+        total_failed: totalFailed,
+        total_processed: totalProcessed,
+      });
+
+      const nextChunkSize = Math.min(BROADCAST_CHUNK_LIMIT, remaining);
+      const kb = new InlineKeyboard()
+        .text(`▶️ Lanjut Kirim ${nextChunkSize} User Berikutnya`, "adm_bc_next").success()
+        .row()
+        .text("🛑 Hentikan Broadcast", "adm_cancel_state").danger();
+
+      await ctx.editMessageText(
+        "📊 <b>PROGRESS BROADCAST (TAHAP SELESAI)</b>\n" +
+          "━━━━━━━━━━━━━━━━━━━━━━\n" +
+          `👥 <b>Sudah Diproses:</b> ${totalProcessed.toLocaleString("id-ID")} user\n` +
+          `✅ <b>Berhasil Terkirim:</b> ${totalSent.toLocaleString("id-ID")}\n` +
+          `❌ <b>Gagal / Bot Diblokir:</b> ${totalFailed.toLocaleString("id-ID")}\n` +
+          `⏳ <b>Sisa Belum Dikirim:</b> <b>${remaining.toLocaleString("id-ID")} user</b>\n` +
+          "━━━━━━━━━━━━━━━━━━━━━━\n" +
+          "Tekan tombol hijau di bawah untuk melanjutkan tahap berikutnya (aman dari timeout & anti kirim dobel).",
+        { parse_mode: "HTML", reply_markup: kb }
+      );
+      return;
+    }
+
+    await clearUserState(ctx.from.id);
+    const kb = new InlineKeyboard().text("⚙️ Kembali ke Panel Admin", "adm_panel").primary();
+    await ctx.editMessageText(
+      "✅ <b>BROADCAST SELESAI 100%!</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `👥 <b>Total Diproses:</b> ${totalProcessed.toLocaleString("id-ID")} pengguna\n` +
+        `✅ <b>Berhasil Terkirim:</b> ${totalSent.toLocaleString("id-ID")}\n` +
+        `❌ <b>Gagal / Bot Diblokir:</b> ${totalFailed.toLocaleString("id-ID")}`,
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  }
+
   bot.callbackQuery("adm_broadcast", async (ctx) => {
     if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
     try {
@@ -1455,66 +1634,16 @@ export function registerAdminHandlers(bot: Bot): void {
       "📢 <b>BROADCAST PENGUMUMAN</b>\n" +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
         "Ketik pesan pengumuman yang ingin dikirim ke seluruh pengguna bot (misal info restock produk).\n" +
-        "Anda akan melihat pratinjau terlebih dahulu sebelum dikirim.",
+        "Anda akan melihat pratinjau & jumlah target terlebih dahulu sebelum dikirim.",
       { parse_mode: "HTML", reply_markup: kb }
     );
   });
 
   bot.callbackQuery("adm_bc_send", async (ctx) => {
-    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
-    const { data: st } = await supabase
-      .from("user_states")
-      .select("state, payload")
-      .eq("user_id", ctx.from.id)
-      .maybeSingle();
+    await executeBroadcastChunk(ctx, "ADM_BROADCAST_CONFIRM");
+  });
 
-    if (!st || st.state !== "ADM_BROADCAST_CONFIRM" || !st.payload?.message) {
-      return ctx.answerCallbackQuery({ text: "Sesi broadcast sudah berakhir.", show_alert: true });
-    }
-
-    const message = String(st.payload.message);
-    await clearUserState(ctx.from.id);
-
-    try {
-      await ctx.answerCallbackQuery({ text: "🚀 Mengirim broadcast..." });
-    } catch {}
-
-    await ctx.editMessageText("🚀 <b>Sedang mengirim broadcast ke semua pengguna...</b>", {
-      parse_mode: "HTML",
-    });
-
-    const { data: users } = await supabase.from("users").select("user_id");
-    const ids = (users || []).map((u: any) => Number(u.user_id)).filter((id) => id > 0);
-
-    const formatted =
-      "📢 <b>PENGUMUMAN TOKO TUMBAL</b>\n" +
-      "━━━━━━━━━━━━━━━━━━━━━━\n" +
-      `${escapeHtml(message)}\n` +
-      "━━━━━━━━━━━━━━━━━━━━━━";
-
-    let success = 0;
-    let failed = 0;
-    const batchSize = 20;
-
-    for (let i = 0; i < ids.length; i += batchSize) {
-      const batch = ids.slice(i, i + batchSize);
-      const results = await Promise.allSettled(
-        batch.map((uid) => bot.api.sendMessage(uid, formatted, { parse_mode: "HTML" }))
-      );
-      for (const r of results) {
-        if (r.status === "fulfilled") success++;
-        else failed++;
-      }
-    }
-
-    const kb = new InlineKeyboard().text("⚙️ Kembali ke Panel Admin", "adm_panel").primary();
-    await ctx.editMessageText(
-      "✅ <b>BROADCAST SELESAI!</b>\n" +
-        "━━━━━━━━━━━━━━━━━━━━━━\n" +
-        `👥 <b>Total Target:</b> ${ids.length} pengguna\n` +
-        `✅ <b>Berhasil Terkirim:</b> ${success}\n` +
-        `❌ <b>Gagal / Bot Diblokir:</b> ${failed}`,
-      { parse_mode: "HTML", reply_markup: kb }
-    );
+  bot.callbackQuery("adm_bc_next", async (ctx) => {
+    await executeBroadcastChunk(ctx, "ADM_BROADCAST_NEXT");
   });
 }
