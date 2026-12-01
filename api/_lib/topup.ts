@@ -9,6 +9,7 @@ import {
   MIN_SIBAGI_AMOUNT,
 } from "./config.js";
 import { createSibagiPayment, evaluateSibagiStatus, getSibagiPaymentStatus } from "./sibagi.js";
+import { checkQrisCreationAllowed } from "./qrisGuard.js";
 import {
   clearUserState,
   confirmTopupAndCredit,
@@ -62,15 +63,18 @@ export async function showTopupMenu(ctx: Context, edit = false): Promise<void> {
   });
 }
 
-export async function createAndSendTopupInvoice(ctx: Context, amount: number): Promise<void> {
-  if (!ctx.from) return;
+export async function createAndSendTopupInvoice(ctx: Context, amount: number): Promise<boolean> {
+  if (!ctx.from) return false;
   if (!Number.isSafeInteger(amount) || amount < MIN_SIBAGI_AMOUNT || amount > MAX_SIBAGI_AMOUNT) {
     await ctx.reply(
       `⚠️ Nominal topup harus antara <b>${formatRupiah(MIN_SIBAGI_AMOUNT)}</b> sampai <b>${formatRupiah(MAX_SIBAGI_AMOUNT)}</b>.`,
       { parse_mode: "HTML" }
     );
-    return;
+    return false;
   }
+
+  const allowed = await checkQrisCreationAllowed(ctx, ctx.from.id);
+  if (!allowed) return false;
 
   const user = await ensureUser(ctx.from);
   const suffix = `${Date.now().toString().slice(-6)}${Math.floor(Math.random() * 90 + 10)}`;
@@ -85,7 +89,7 @@ export async function createAndSendTopupInvoice(ctx: Context, amount: number): P
       "❌ <b>Gagal membuat tagihan QRIS.</b>\nSilakan coba beberapa saat lagi atau hubungi admin.",
       { parse_mode: "HTML" }
     );
-    return;
+    return false;
   }
 
   const { data: newTopup, error } = await supabase
@@ -106,7 +110,7 @@ export async function createAndSendTopupInvoice(ctx: Context, amount: number): P
   if (error || !newTopup) {
     console.error("Insert topup DB error:", error);
     await ctx.reply("❌ Gagal menyimpan data topup ke database. Silakan coba kembali.");
-    return;
+    return false;
   }
 
   const qrBuffer = await QRCode.toBuffer(payment.qrValue, { width: 400, margin: 2 });
@@ -137,6 +141,7 @@ export async function createAndSendTopupInvoice(ctx: Context, amount: number): P
     parse_mode: "HTML",
     reply_markup: kb,
   });
+  return true;
 }
 
 async function finalizePaidTopup(bot: Bot, ctx: Context, topup: any): Promise<boolean> {
@@ -175,7 +180,7 @@ async function finalizePaidTopup(bot: Bot, ctx: Context, topup: any): Promise<bo
   try {
     await bot.api.sendMessage(
       ADMIN_ID,
-      "💵 <b>TOPUP SALDO MASUK (QRIS SIBAGI)!</b>\n\n" +
+      "💵 <b>TOPUP SALDO MASUK (QRIS)!</b>\n\n" +
         `🆔 <b>Invoice:</b> <code>${escapeHtml(topup.invoice)}</code>\n` +
         `👤 <b>User:</b> ${escapeHtml(ctx.from?.first_name || "User")} (@${ctx.from?.username || "-"} | <code>${topup.user_id}</code>)\n` +
         `💰 <b>Saldo Masuk:</b> ${formatRupiah(result.addedAmount)}\n` +
@@ -243,19 +248,24 @@ export function registerTopupHandlers(bot: Bot): void {
       return;
     }
     try {
-      await ctx.answerCallbackQuery({ text: "⚡ Membuat QRIS topup..." });
+      await ctx.answerCallbackQuery({ text: "⚡ Memeriksa & membuat QRIS..." });
     } catch {}
     await clearUserState(ctx.from.id);
-    try {
-      await ctx.deleteMessage();
-    } catch {}
-    await createAndSendTopupInvoice(ctx, amount);
+    const created = await createAndSendTopupInvoice(ctx, amount);
+    if (created) {
+      try {
+        await ctx.deleteMessage();
+      } catch {}
+    }
   });
 
   bot.callbackQuery("topup_custom", async (ctx) => {
     try {
       await ctx.answerCallbackQuery();
     } catch {}
+    const allowed = await checkQrisCreationAllowed(ctx, ctx.from.id);
+    if (!allowed) return;
+
     await setUserState(ctx.from.id, "AWAITING_TOPUP_AMOUNT");
     const kb = new InlineKeyboard().text("❌ Batal", "cancel_state").danger();
     const msg =

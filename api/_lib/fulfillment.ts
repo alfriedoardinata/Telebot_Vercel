@@ -27,7 +27,7 @@ export async function fulfillPaidOrder(
       ? "Saldo Bot"
       : trx.payment_method === "QRIS_DANA"
         ? "QRIS DANA"
-        : "QRIS Sibagi";
+        : "QRIS";
 
   const handleAutoRefund = async (reason: string): Promise<FulfillmentResult> => {
     const refundAmount = Number(trx.amount || 0);

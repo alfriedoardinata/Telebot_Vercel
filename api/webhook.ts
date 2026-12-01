@@ -22,6 +22,7 @@ import {
   supabase,
 } from "./_lib/supabase.js";
 import { createSibagiPayment, evaluateSibagiStatus, getSibagiPaymentStatus } from "./_lib/sibagi.js";
+import { checkQrisCreationAllowed } from "./_lib/qrisGuard.js";
 import { fulfillPaidOrder } from "./_lib/fulfillment.js";
 import {
   BTN_ADMIN_CONTACT,
@@ -233,7 +234,7 @@ async function showRiwayatTopup(ctx: Context, edit = false): Promise<void> {
           ? "Tambah Admin"
           : tp.source === "AUTO_REFUND"
             ? "Auto-Refund"
-            : "QRIS Sibagi";
+            : "QRIS";
       teks += `${icon} <code>${escapeHtml(tp.invoice)}</code>\n`;
       teks += `💵 ${formatRupiah(Number(tp.amount))} • ${src} • <i>${escapeHtml(tp.status)}</i>\n\n`;
     }
@@ -277,7 +278,7 @@ async function showCheckoutPaymentOptions(
   }
 
   if (qrisValid) {
-    kb.text("📱 Bayar QRIS Sibagi (Langsung)", `pay_qris_${product.id}_${quantity}`).primary().row();
+    kb.text("📱 Bayar QRIS (Langsung)", `pay_qris_${product.id}_${quantity}`).primary().row();
   }
 
   kb.text("🔙 Kembali ke Produk", `detail_${product.id}`);
@@ -513,14 +514,17 @@ bot.callbackQuery(/^pay_saldo_(\d+)_(\d+)$/, async (ctx) => {
   await fulfillPaidOrder(bot, newTrx, { autoRefundOnOutOfStock: true });
 });
 
-// ==================== 4. PEMBAYARAN HYBRID: QRIS SIBAGI LANGSUNG ====================
+// ==================== 4. PEMBAYARAN HYBRID: QRIS LANGSUNG ====================
 bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
   const productId = Number(ctx.match[1]);
   const quantity = Number(ctx.match[2]);
 
   try {
-    await ctx.answerCallbackQuery({ text: "⚡ Menyiapkan QRIS Sibagi..." });
+    await ctx.answerCallbackQuery({ text: "⚡ Memeriksa & menyiapkan QRIS..." });
   } catch {}
+
+  const allowed = await checkQrisCreationAllowed(ctx, ctx.from.id);
+  if (!allowed) return;
 
   const product = await getProductById(productId);
   if (!product || !product.is_active || product.stock < quantity) {
@@ -547,7 +551,7 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
     payment = await createSibagiPayment(subtotal, user.first_name || "User", invoice);
   } catch (err: any) {
     console.error("createSibagiPayment order error:", err);
-    await ctx.reply("❌ Gagal membuat tagihan QRIS Sibagi. Silakan coba lagi atau bayar pakai Saldo.");
+    await ctx.reply("❌ Gagal membuat tagihan QRIS. Silakan coba lagi atau bayar pakai Saldo.");
     return;
   }
 
