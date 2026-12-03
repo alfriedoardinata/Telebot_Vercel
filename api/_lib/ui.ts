@@ -1,31 +1,20 @@
-import { InlineKeyboard, Keyboard } from "grammy";
+import { InlineKeyboard } from "grammy";
 import { ADMIN_URL, ADMIN_USERNAME, escapeHtml, formatRupiah } from "./config.js";
 
-export const BTN_KATALOG = "🛍️ Katalog Produk";
-export const BTN_TOPUP = "💰 Topup Saldo";
-export const BTN_PROFIL = "👤 Profil & Saldo";
-export const BTN_RIWAYAT = "📜 Riwayat";
-export const BTN_PANDUAN = "ℹ️ Panduan";
-export const BTN_ADMIN_CONTACT = "💬 Hubungi Admin";
-export const BTN_ADMIN_PANEL = "⚙️ Panel Admin";
+export const USER_MENU_COMMANDS = [
+  { command: "start", description: "Menu Utama & Dashboard" },
+  { command: "katalog", description: "Lihat Katalog & Beli Produk" },
+  { command: "topup", description: "Topup Saldo via QRIS" },
+  { command: "profil", description: "Cek Profil & Saldo Anda" },
+  { command: "riwayat", description: "Riwayat Pesanan & Topup" },
+  { command: "panduan", description: "Panduan Transaksi & Topup" },
+  { command: "bantuan", description: `Hubungi Admin (@${ADMIN_USERNAME})` },
+];
 
-export function buildBottomMenu(admin: boolean): Keyboard {
-  const kb = new Keyboard()
-    .text(BTN_KATALOG).primary()
-    .text(BTN_TOPUP).primary()
-    .row()
-    .text(BTN_PROFIL).primary()
-    .text(BTN_RIWAYAT).primary()
-    .row()
-    .text(BTN_PANDUAN)
-    .text(BTN_ADMIN_CONTACT);
-
-  if (admin) {
-    kb.row().text(BTN_ADMIN_PANEL).success();
-  }
-
-  return kb.resized().persistent();
-}
+export const ADMIN_MENU_COMMANDS = [
+  ...USER_MENU_COMMANDS,
+  { command: "admin", description: "Panel Admin Toko (Khusus Admin)" },
+];
 
 export function buildMainMenuInline(admin: boolean): InlineKeyboard {
   const kb = new InlineKeyboard()
@@ -58,7 +47,7 @@ export function buildMainMenuText(firstName: string, balance: number): string {
     "• Pengiriman berkas <b>.txt</b> langsung otomatis\n" +
     "• Topup saldo cepat via QRIS (semua e-wallet & m-banking)\n" +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
-    "Silakan pilih menu di bawah:"
+    "Silakan pilih menu di bawah atau tekan tombol biru <b>≡ Menu</b> di pojok kiri bawah:"
   );
 }
 

@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
 import QRCode from "qrcode";
 import {
+  ADMIN_ID,
   BOT_TOKEN,
   escapeHtml,
   formatRupiah,
@@ -25,22 +26,16 @@ import { createSibagiPayment, evaluateSibagiStatus, getSibagiPaymentStatus } fro
 import { checkQrisCreationAllowed } from "./_lib/qrisGuard.js";
 import { fulfillPaidOrder } from "./_lib/fulfillment.js";
 import {
-  BTN_ADMIN_CONTACT,
-  BTN_ADMIN_PANEL,
-  BTN_KATALOG,
-  BTN_PANDUAN,
-  BTN_PROFIL,
-  BTN_RIWAYAT,
-  BTN_TOPUP,
+  ADMIN_MENU_COMMANDS,
   buildAdminContactKeyboard,
   buildAdminContactText,
-  buildBottomMenu,
   buildMainMenuInline,
   buildMainMenuText,
   buildPanduanText,
+  USER_MENU_COMMANDS,
 } from "./_lib/ui.js";
-import { handleTopupCustomInput, registerTopupHandlers, showTopupMenu } from "./_lib/topup.js";
-import { handleAdminStateInput, registerAdminHandlers, showAdminPanel } from "./_lib/admin.js";
+import { handleTopupCustomInput, registerTopupHandlers } from "./_lib/topup.js";
+import { handleAdminStateInput, registerAdminHandlers } from "./_lib/admin.js";
 
 const bot = new Bot(BOT_TOKEN);
 
@@ -310,23 +305,61 @@ async function showCheckoutPaymentOptions(
   await ctx.reply(teks, { parse_mode: "HTML", reply_markup: kb });
 }
 
-// ==================== 1. COMMAND: /start ====================
+// ==================== 1. COMMANDS MENU BIRU GARIS 3 (≡ Menu) ====================
 bot.command("start", async (ctx) => {
   if (!ctx.from) return;
   await clearUserState(ctx.from.id);
   const user = await ensureUser(ctx.from);
   const admin = isAdmin(ctx.from.id);
 
-  // Pasang Bottom Reply Keyboard warna biru permanen
-  await ctx.reply("🔵 <b>Menu navigasi aktif di bawah chat!</b>", {
-    parse_mode: "HTML",
-    reply_markup: buildBottomMenu(admin),
-  });
+  // Hapus keyboard bawah lama secara bersih (tanpa meninggalkan pesan sampah)
+  try {
+    const tmp = await ctx.reply("✨", { reply_markup: { remove_keyboard: true } });
+    await ctx.api.deleteMessage(ctx.chat.id, tmp.message_id);
+  } catch {}
 
-  // Tampilkan pesan menu utama + inline keyboard warna biru
+  // Tampilkan Dashboard bersih + tombol inline berwarna
   await ctx.reply(buildMainMenuText(user.first_name || "Kak", user.balance), {
     parse_mode: "HTML",
     reply_markup: buildMainMenuInline(admin),
+  });
+});
+
+bot.command("katalog", async (ctx) => {
+  if (!ctx.from) return;
+  await clearUserState(ctx.from.id);
+  await showKatalog(ctx, false);
+});
+
+bot.command("profil", async (ctx) => {
+  if (!ctx.from) return;
+  await clearUserState(ctx.from.id);
+  await showProfil(ctx, false);
+});
+
+bot.command("riwayat", async (ctx) => {
+  if (!ctx.from) return;
+  await clearUserState(ctx.from.id);
+  await showRiwayatPesanan(ctx, false);
+});
+
+bot.command("panduan", async (ctx) => {
+  if (!ctx.from) return;
+  await clearUserState(ctx.from.id);
+  const kb = new InlineKeyboard()
+    .text("🛍️ Mulai Beli", "menu_katalog").primary()
+    .text("💰 Topup Saldo", "menu_topup").primary()
+    .row()
+    .text("🔙 Kembali ke Menu", "menu_start");
+  await ctx.reply(buildPanduanText(), { parse_mode: "HTML", reply_markup: kb });
+});
+
+bot.command("bantuan", async (ctx) => {
+  if (!ctx.from) return;
+  await clearUserState(ctx.from.id);
+  await ctx.reply(buildAdminContactText(ctx.from.id), {
+    parse_mode: "HTML",
+    reply_markup: buildAdminContactKeyboard(),
   });
 });
 
@@ -852,7 +885,7 @@ bot.callbackQuery("menu_admin", async (ctx) => {
 registerTopupHandlers(bot);
 registerAdminHandlers(bot);
 
-// ==================== 8. ROUTER BOTTOM MENU & STATE INPUT ====================
+// ==================== 8. ROUTER STATE INPUT ====================
 bot.on("message:document", async (ctx) => {
   if (!ctx.from) return;
   const userState = await getUserState(ctx.from.id);
@@ -867,49 +900,6 @@ bot.on("message:text", async (ctx) => {
 
   // Abaikan command tidak dikenal agar tidak bentrok dengan state
   if (text.startsWith("/")) return;
-
-  // Cek tombol Bottom Reply Keyboard (otomatis reset state agar tidak pernah nyangkut)
-  if (text === BTN_KATALOG) {
-    await clearUserState(ctx.from.id);
-    await showKatalog(ctx, false);
-    return;
-  }
-  if (text === BTN_TOPUP) {
-    await clearUserState(ctx.from.id);
-    await showTopupMenu(ctx, false);
-    return;
-  }
-  if (text === BTN_PROFIL) {
-    await clearUserState(ctx.from.id);
-    await showProfil(ctx, false);
-    return;
-  }
-  if (text === BTN_RIWAYAT) {
-    await clearUserState(ctx.from.id);
-    await showRiwayatPesanan(ctx, false);
-    return;
-  }
-  if (text === BTN_PANDUAN) {
-    await clearUserState(ctx.from.id);
-    const kb = new InlineKeyboard()
-      .text("🛍️ Mulai Beli", "menu_katalog").primary()
-      .text("💰 Topup Saldo", "menu_topup").primary();
-    await ctx.reply(buildPanduanText(), { parse_mode: "HTML", reply_markup: kb });
-    return;
-  }
-  if (text === BTN_ADMIN_CONTACT) {
-    await clearUserState(ctx.from.id);
-    await ctx.reply(buildAdminContactText(ctx.from.id), {
-      parse_mode: "HTML",
-      reply_markup: buildAdminContactKeyboard(),
-    });
-    return;
-  }
-  if (text === BTN_ADMIN_PANEL) {
-    await clearUserState(ctx.from.id);
-    await showAdminPanel(ctx, false);
-    return;
-  }
 
   // Cek apakah user/admin sedang berada di dalam state interaktif
   const userState = await getUserState(ctx.from.id);
@@ -949,14 +939,29 @@ bot.on("message:text", async (ctx) => {
   }
 });
 
-// ==================== VERCEL HANDLER (SAFE INIT) ====================
+// ==================== VERCEL HANDLER (SAFE INIT + MENU BIRU ≡) ====================
 let isBotInitialized = false;
+
+async function setupTelegramMenuButton() {
+  try {
+    await bot.api.setMyCommands(USER_MENU_COMMANDS);
+    await bot.api.setMyCommands(ADMIN_MENU_COMMANDS, {
+      scope: { type: "chat", chat_id: ADMIN_ID },
+    });
+    await bot.api.setChatMenuButton({
+      menu_button: { type: "commands" },
+    });
+  } catch (err) {
+    console.error("setupTelegramMenuButton warning:", err);
+  }
+}
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method === "POST") {
     try {
       if (!isBotInitialized) {
         await bot.init();
+        await setupTelegramMenuButton();
         isBotInitialized = true;
       }
       await bot.handleUpdate(req.body);
