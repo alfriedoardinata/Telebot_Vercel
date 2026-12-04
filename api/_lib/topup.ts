@@ -78,7 +78,7 @@ export async function createAndSendTopupInvoice(ctx: Context, amount: number): P
 
   await ensureUser(ctx.from);
   const suffix = `${Date.now().toString().slice(-6)}${Math.floor(Math.random() * 90 + 10)}`;
-  const orderId = `TOPUP-${ctx.from.id}-${suffix}`;
+  const orderId = `TT-TOPUP-${ctx.from.id}-${suffix}`;
 
   let payment;
   try {
@@ -135,7 +135,7 @@ export async function createAndSendTopupInvoice(ctx: Context, amount: number): P
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     "📌 <b>Cara Pembayaran:</b>\n" +
     "1. Scan QRIS di atas via <b>DANA, GoPay, OVO, ShopeePay, BCA, atau m-Banking</b>.\n" +
-    "2. Saldo akan masuk otomatis setelah transfer berhasil, atau tekan <b>🔄 Cek Status</b>.\n" +
+    "2. Setelah transfer berhasil, tekan tombol <b>🔄 Cek Status</b> di bawah agar saldo langsung masuk.\n" +
     `3. QRIS otomatis kadaluarsa dalam <b>${QRIS_EXPIRE_MINUTES} menit</b> jika belum dibayar.`;
 
   await ctx.replyWithPhoto(new InputFile(payment.qrBuffer, `${payment.orderId}.png`), {
