@@ -6,8 +6,9 @@ export const ADMIN_ID = Number(process.env.ADMIN_ID || "1294259168");
 export const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || "Alfriedo01").replace(/^@/, "");
 export const ADMIN_URL = `https://t.me/${ADMIN_USERNAME}`;
 
-export const MIN_SIBAGI_AMOUNT = 1000;
-export const MAX_SIBAGI_AMOUNT = 1000000;
+export const MIN_QRIS_AMOUNT = 2000;
+export const MAX_QRIS_AMOUNT = 10000000;
+export const QRIS_EXPIRE_MINUTES = 20;
 
 export function isAdmin(userId?: number): boolean {
   return typeof userId === "number" && userId === ADMIN_ID;

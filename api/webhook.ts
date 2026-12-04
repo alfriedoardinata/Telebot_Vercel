@@ -1,6 +1,5 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
-import QRCode from "qrcode";
 import {
   ADMIN_ID,
   BOT_TOKEN,
@@ -8,8 +7,9 @@ import {
   formatRupiah,
   formatWib,
   isAdmin,
-  MAX_SIBAGI_AMOUNT,
-  MIN_SIBAGI_AMOUNT,
+  MAX_QRIS_AMOUNT,
+  MIN_QRIS_AMOUNT,
+  QRIS_EXPIRE_MINUTES,
 } from "./_lib/config.js";
 import {
   claimTransactionPaid,
@@ -22,7 +22,7 @@ import {
   setUserState,
   supabase,
 } from "./_lib/supabase.js";
-import { createSibagiPayment, evaluateSibagiStatus, getSibagiPaymentStatus } from "./_lib/sibagi.js";
+import { checkCashiStatus, createCashiPayment } from "./_lib/cashi.js";
 import { checkQrisCreationAllowed } from "./_lib/qrisGuard.js";
 import { fulfillPaidOrder } from "./_lib/fulfillment.js";
 import {
@@ -261,7 +261,7 @@ async function showCheckoutPaymentOptions(
   const user = await ensureUser(ctx.from);
   const subtotal = product.price * quantity;
   const saldoCukup = user.balance >= subtotal;
-  const qrisValid = subtotal >= MIN_SIBAGI_AMOUNT && subtotal <= MAX_SIBAGI_AMOUNT;
+  const qrisValid = subtotal >= MIN_QRIS_AMOUNT && subtotal <= MAX_QRIS_AMOUNT;
 
   const kb = new InlineKeyboard();
   if (saldoCukup) {
@@ -292,7 +292,7 @@ async function showCheckoutPaymentOptions(
       : `⚠️ <i>(Kurang ${formatRupiah(subtotal - user.balance)})</i>`) +
     "\n━━━━━━━━━━━━━━━━━━━━━━\n" +
     (!qrisValid
-      ? `ℹ️ <i>Pembayaran QRIS langsung mendukung nominal ${formatRupiah(MIN_SIBAGI_AMOUNT)} – ${formatRupiah(MAX_SIBAGI_AMOUNT)}. Gunakan saldo untuk nominal ini.</i>\n\n`
+      ? `ℹ️ <i>Pembayaran QRIS langsung mendukung nominal ${formatRupiah(MIN_QRIS_AMOUNT)} – ${formatRupiah(MAX_QRIS_AMOUNT)}. Gunakan saldo untuk nominal ini.</i>\n\n`
       : "") +
     "Pilih metode pembayaran di bawah:";
 
@@ -566,24 +566,29 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
   }
 
   const subtotal = product.price * quantity;
-  if (subtotal < MIN_SIBAGI_AMOUNT || subtotal > MAX_SIBAGI_AMOUNT) {
+  if (subtotal < MIN_QRIS_AMOUNT || subtotal > MAX_QRIS_AMOUNT) {
     const kb = new InlineKeyboard().text("💰 Topup Saldo", "menu_topup").primary();
     await ctx.reply(
-      `⚠️ Pembayaran QRIS langsung hanya untuk nominal <b>${formatRupiah(MIN_SIBAGI_AMOUNT)}</b> – <b>${formatRupiah(MAX_SIBAGI_AMOUNT)}</b>. Silakan gunakan pembayaran Saldo.`,
+      `⚠️ Pembayaran QRIS langsung hanya untuk nominal <b>${formatRupiah(MIN_QRIS_AMOUNT)}</b> – <b>${formatRupiah(MAX_QRIS_AMOUNT)}</b>. Silakan gunakan pembayaran Saldo.`,
       { parse_mode: "HTML", reply_markup: kb }
     );
     return;
   }
 
-  const user = await ensureUser(ctx.from);
+  await ensureUser(ctx.from);
   const suffix = `${Date.now().toString().slice(-6)}${Math.floor(Math.random() * 90 + 10)}`;
-  const invoice = `TRX-${ctx.from.id}-${suffix}`;
+  const orderId = `TRX-${ctx.from.id}-${suffix}`;
 
   let payment;
   try {
-    payment = await createSibagiPayment(subtotal, user.first_name || "User", invoice);
+    payment = await createCashiPayment({
+      amount: subtotal,
+      orderId,
+      passFeeToBuyer: true,
+      feePercent: 0.7,
+    });
   } catch (err: any) {
-    console.error("createSibagiPayment order error:", err);
+    console.error("createCashiPayment order error:", err);
     await ctx.reply("❌ Gagal membuat tagihan QRIS. Silakan coba lagi atau bayar pakai Saldo.");
     return;
   }
@@ -596,11 +601,11 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
       username: ctx.from.username || null,
       product_id: product.id,
       quantity,
-      amount: subtotal,
+      amount: payment.baseAmount,
       total_amount: payment.totalAmount,
-      payment_method: "QRIS_SIBAGI",
-      payment_id: payment.paymentId,
-      invoice,
+      payment_method: "QRIS",
+      payment_id: payment.orderId,
+      invoice: payment.orderId,
       expired_at: payment.expiredAt,
       status: "MENUNGGU_PEMBAYARAN",
     })
@@ -613,9 +618,6 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
     return;
   }
 
-  const qrBuffer = await QRCode.toBuffer(payment.qrValue, { width: 400, margin: 2 });
-  const fee = Math.max(0, payment.totalAmount - subtotal);
-
   const invoiceKeyboard = new InlineKeyboard()
     .text("🔄 Cek Pembayaran", `cek_bayar_${newTrx.id}`).primary()
     .text("🔴 Batalkan Pesanan", `batal_${newTrx.id}`).danger()
@@ -625,24 +627,25 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
   const teksInvoice =
     `🧾 <b>INVOICE PEMBAYARAN #TRX-${newTrx.id}</b>\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    `🆔 <b>Kode:</b> <code>${escapeHtml(payment.orderId)}</code>\n` +
     `📦 <b>Produk:</b> ${escapeHtml(product.name)}\n` +
     `🔢 <b>Jumlah:</b> ${quantity} item\n` +
-    `💰 <b>Subtotal:</b> ${formatRupiah(subtotal)}\n` +
-    `🏷️ <b>Biaya Layanan:</b> ${formatRupiah(fee)}\n` +
+    `💰 <b>Subtotal:</b> ${formatRupiah(payment.baseAmount)}\n` +
+    `🏷️ <b>Biaya Layanan:</b> ${formatRupiah(payment.feeAndUnique)}\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `💵 <b>TOTAL BAYAR:</b> <code>${formatRupiah(payment.totalAmount)}</code>\n` +
-    `⏳ <b>Berlaku Hingga:</b> ${formatWib(payment.expiredAt)}\n` +
+    `⏳ <b>Berlaku ${QRIS_EXPIRE_MINUTES} Menit Hingga:</b> ${formatWib(payment.expiredAt)}\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     "📌 <b>PETUNJUK BAYAR:</b>\n" +
     "1. Scan QRIS di atas via <b>DANA, GoPay, OVO, ShopeePay, BCA, atau m-Banking</b>.\n" +
-    "2. Setelah transfer sukses, tekan tombol <b>🔄 Cek Pembayaran</b> di bawah.\n" +
-    "3. Produk langsung dikirim otomatis ke chat ini!";
+    "2. Produk otomatis dikirim setelah transfer berhasil, atau tekan <b>🔄 Cek Pembayaran</b>.\n" +
+    `3. QRIS otomatis kadaluarsa dalam <b>${QRIS_EXPIRE_MINUTES} menit</b> jika belum dibayar.`;
 
   try {
     await ctx.deleteMessage();
   } catch {}
 
-  await ctx.replyWithPhoto(new InputFile(qrBuffer, `${invoice}.png`), {
+  await ctx.replyWithPhoto(new InputFile(payment.qrBuffer, `${payment.orderId}.png`), {
     caption: teksInvoice,
     parse_mode: "HTML",
     reply_markup: invoiceKeyboard,
@@ -690,13 +693,14 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
     return;
   }
 
-  // Transaksi QRIS Sibagi
-  if (trx.payment_id) {
+  // Transaksi QRIS
+  const orderKey = String(trx.invoice || trx.payment_id || "");
+  if (orderKey) {
     let statusRes;
     try {
-      statusRes = await getSibagiPaymentStatus(String(trx.payment_id));
+      statusRes = await checkCashiStatus(orderKey);
     } catch (err: any) {
-      console.error("getSibagiPaymentStatus order error:", err);
+      console.error("checkCashiStatus order error:", err);
       await ctx.reply("⚠️ Gagal menghubungi server pembayaran. Coba klik <b>🔄 Cek Pembayaran</b> beberapa detik lagi.", {
         parse_mode: "HTML",
       });
@@ -704,9 +708,8 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
     }
 
     const expectedTotal = Number(trx.total_amount || trx.amount);
-    const evalRes = evaluateSibagiStatus(statusRes, String(trx.payment_id), expectedTotal);
 
-    if (evalRes.isPaid) {
+    if (statusRes.isPaid) {
       // Atomic claim: 100% cegah dobel kirim file .txt!
       const claimed = await claimTransactionPaid(Number(trx.id));
       try {
@@ -721,7 +724,7 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
     }
 
     const isPastExpired = trx.expired_at && new Date(trx.expired_at).getTime() < Date.now();
-    if (evalRes.isExpiredOrFailed || isPastExpired) {
+    if (statusRes.isExpiredOrFailed || isPastExpired) {
       await supabase
         .from("transactions")
         .update({ status: "EXPIRED" })
@@ -731,24 +734,28 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
         await ctx.deleteMessage();
       } catch {}
       const kb = new InlineKeyboard().text("🛍️ Buka Katalog", "menu_katalog").primary();
-      await ctx.reply("⌛ <b>Invoice pesanan telah kadaluarsa.</b> Silakan buat pesanan baru.", {
-        parse_mode: "HTML",
-        reply_markup: kb,
-      });
+      await ctx.reply(
+        `⌛ <b>Invoice pesanan telah kadaluarsa (melewati batas ${QRIS_EXPIRE_MINUTES} menit).</b> Silakan buat pesanan baru.`,
+        {
+          parse_mode: "HTML",
+          reply_markup: kb,
+        }
+      );
       return;
     }
 
     await ctx.reply(
       "⏳ <b>MENUNGGU PEMBAYARAN</b>\n" +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
-        `Tagihan: <b>${formatRupiah(expectedTotal)}</b>\n\n` +
+        `Tagihan: <b>${formatRupiah(expectedTotal)}</b>\n` +
+        `Berlaku Hingga: ${formatWib(trx.expired_at)}\n\n` +
         "Pembayaran belum terdeteksi. Jika Anda baru saja transfer, tunggu 5–10 detik lalu tekan <b>🔄 Cek Pembayaran</b> kembali.",
       { parse_mode: "HTML" }
     );
     return;
   }
 
-  // Fallback transaksi lama (QRIS DANA sebelum migrasi)
+  // Fallback transaksi lama
   await ctx.reply(
     "⏳ <b>MENUNGGU PEMBAYARAN</b>\n" +
       "━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -783,13 +790,12 @@ bot.callbackQuery(/^batal_(\d+)$/, async (ctx) => {
     return;
   }
 
-  // Pengaman ekstra: cek sekali ke Sibagi sebelum membatalkan!
-  if (trx.payment_id) {
+  // Pengaman ekstra: cek sekali sebelum membatalkan!
+  const orderKey = String(trx.invoice || trx.payment_id || "");
+  if (orderKey) {
     try {
-      const expectedTotal = Number(trx.total_amount || trx.amount);
-      const statusRes = await getSibagiPaymentStatus(String(trx.payment_id), 6000);
-      const evalRes = evaluateSibagiStatus(statusRes, String(trx.payment_id), expectedTotal);
-      if (evalRes.isPaid) {
+      const statusRes = await checkCashiStatus(orderKey, { timeoutMs: 6000 });
+      if (statusRes.isPaid) {
         const claimed = await claimTransactionPaid(Number(trx.id));
         try {
           await ctx.deleteMessage();

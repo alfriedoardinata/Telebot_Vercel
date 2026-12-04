@@ -1,14 +1,14 @@
 import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
-import QRCode from "qrcode";
 import {
   ADMIN_ID,
   escapeHtml,
   formatRupiah,
   formatWib,
-  MAX_SIBAGI_AMOUNT,
-  MIN_SIBAGI_AMOUNT,
+  MAX_QRIS_AMOUNT,
+  MIN_QRIS_AMOUNT,
+  QRIS_EXPIRE_MINUTES,
 } from "./config.js";
-import { createSibagiPayment, evaluateSibagiStatus, getSibagiPaymentStatus } from "./sibagi.js";
+import { checkCashiStatus, createCashiPayment } from "./cashi.js";
 import { checkQrisCreationAllowed } from "./qrisGuard.js";
 import {
   clearUserState,
@@ -44,7 +44,7 @@ export async function showTopupMenu(ctx: Context, edit = false): Promise<void> {
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `💳 <b>Saldo Anda Saat Ini:</b> <code>${formatRupiah(user.balance)}</code>\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
-    "Pilih nominal topup di bawah ini, atau tekan <b>✏️ Nominal Lain</b> untuk mengetik nominal bebas (Rp 1.000 – Rp 1.000.000).\n\n" +
+    `Pilih nominal topup di bawah ini, atau tekan <b>✏️ Nominal Lain</b> untuk mengetik nominal bebas (${formatRupiah(MIN_QRIS_AMOUNT)} – ${formatRupiah(MAX_QRIS_AMOUNT)}).\n\n` +
     "💡 <i>Shortcut cepat:</i> ketik <code>/topup 15000</code>";
 
   if (edit) {
@@ -65,9 +65,9 @@ export async function showTopupMenu(ctx: Context, edit = false): Promise<void> {
 
 export async function createAndSendTopupInvoice(ctx: Context, amount: number): Promise<boolean> {
   if (!ctx.from) return false;
-  if (!Number.isSafeInteger(amount) || amount < MIN_SIBAGI_AMOUNT || amount > MAX_SIBAGI_AMOUNT) {
+  if (!Number.isSafeInteger(amount) || amount < MIN_QRIS_AMOUNT || amount > MAX_QRIS_AMOUNT) {
     await ctx.reply(
-      `⚠️ Nominal topup harus antara <b>${formatRupiah(MIN_SIBAGI_AMOUNT)}</b> sampai <b>${formatRupiah(MAX_SIBAGI_AMOUNT)}</b>.`,
+      `⚠️ Nominal topup harus antara <b>${formatRupiah(MIN_QRIS_AMOUNT)}</b> sampai <b>${formatRupiah(MAX_QRIS_AMOUNT)}</b>.`,
       { parse_mode: "HTML" }
     );
     return false;
@@ -76,15 +76,20 @@ export async function createAndSendTopupInvoice(ctx: Context, amount: number): P
   const allowed = await checkQrisCreationAllowed(ctx, ctx.from.id);
   if (!allowed) return false;
 
-  const user = await ensureUser(ctx.from);
+  await ensureUser(ctx.from);
   const suffix = `${Date.now().toString().slice(-6)}${Math.floor(Math.random() * 90 + 10)}`;
-  const invoice = `TOPUP-${ctx.from.id}-${suffix}`;
+  const orderId = `TOPUP-${ctx.from.id}-${suffix}`;
 
   let payment;
   try {
-    payment = await createSibagiPayment(amount, user.first_name || "User", invoice);
+    payment = await createCashiPayment({
+      amount,
+      orderId,
+      passFeeToBuyer: true,
+      feePercent: 0.7,
+    });
   } catch (err: any) {
-    console.error("createSibagiPayment error:", err);
+    console.error("createCashiPayment topup error:", err);
     await ctx.reply(
       "❌ <b>Gagal membuat tagihan QRIS.</b>\nSilakan coba beberapa saat lagi atau hubungi admin.",
       { parse_mode: "HTML" }
@@ -95,12 +100,12 @@ export async function createAndSendTopupInvoice(ctx: Context, amount: number): P
   const { data: newTopup, error } = await supabase
     .from("topups")
     .insert({
-      invoice,
+      invoice: payment.orderId,
       user_id: ctx.from.id,
-      amount,
+      amount: payment.baseAmount,
       total_amount: payment.totalAmount,
-      payment_id: payment.paymentId,
-      source: "SIBAGI_QRIS",
+      payment_id: payment.orderId,
+      source: "QRIS",
       status: "PENDING",
       expired_at: payment.expiredAt,
     })
@@ -113,9 +118,6 @@ export async function createAndSendTopupInvoice(ctx: Context, amount: number): P
     return false;
   }
 
-  const qrBuffer = await QRCode.toBuffer(payment.qrValue, { width: 400, margin: 2 });
-  const fee = Math.max(0, payment.totalAmount - amount);
-
   const kb = new InlineKeyboard()
     .text("🔄 Cek Status", `topup_cek_${newTopup.id}`).primary()
     .text("🔴 Batalkan Topup", `topup_batal_${newTopup.id}`).danger()
@@ -123,25 +125,66 @@ export async function createAndSendTopupInvoice(ctx: Context, amount: number): P
     .text("💬 Bantuan Admin", "menu_admin");
 
   const caption =
-    `🧾 <b>INVOICE TOPUP SALDO</b>\n` +
+    "🧾 <b>INVOICE TOPUP SALDO</b>\n" +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
-    `🆔 <b>Invoice:</b> <code>${invoice}</code>\n` +
-    `💰 <b>Saldo Masuk:</b> ${formatRupiah(amount)}\n` +
-    `🏷️ <b>Biaya Layanan:</b> ${formatRupiah(fee)}\n` +
+    `🆔 <b>Invoice:</b> <code>${escapeHtml(payment.orderId)}</code>\n` +
+    `💰 <b>Saldo Masuk:</b> ${formatRupiah(payment.baseAmount)}\n` +
+    `🏷️ <b>Biaya Layanan:</b> ${formatRupiah(payment.feeAndUnique)}\n` +
     `💵 <b>TOTAL BAYAR:</b> <code>${formatRupiah(payment.totalAmount)}</code>\n` +
-    `⏳ <b>Berlaku Hingga:</b> ${formatWib(payment.expiredAt)}\n` +
+    `⏳ <b>Berlaku ${QRIS_EXPIRE_MINUTES} Menit Hingga:</b> ${formatWib(payment.expiredAt)}\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     "📌 <b>Cara Pembayaran:</b>\n" +
     "1. Scan QRIS di atas via <b>DANA, GoPay, OVO, ShopeePay, BCA, atau m-Banking</b>.\n" +
-    "2. Setelah transfer berhasil, tekan tombol <b>🔄 Cek Status</b> di bawah.\n" +
-    "3. Saldo otomatis langsung masuk ke akun Anda!";
+    "2. Saldo akan masuk otomatis setelah transfer berhasil, atau tekan <b>🔄 Cek Status</b>.\n" +
+    `3. QRIS otomatis kadaluarsa dalam <b>${QRIS_EXPIRE_MINUTES} menit</b> jika belum dibayar.`;
 
-  await ctx.replyWithPhoto(new InputFile(qrBuffer, `${invoice}.png`), {
+  await ctx.replyWithPhoto(new InputFile(payment.qrBuffer, `${payment.orderId}.png`), {
     caption,
     parse_mode: "HTML",
     reply_markup: kb,
   });
   return true;
+}
+
+export async function notifyTopupCredited(
+  bot: Bot,
+  topup: any,
+  addedAmount: number,
+  newBalance: number,
+  userInfo?: { firstName?: string | null; username?: string | null }
+): Promise<void> {
+  const kb = new InlineKeyboard()
+    .text("🛍️ Beli Produk", "menu_katalog").primary()
+    .text("💰 Topup Lagi", "menu_topup").primary()
+    .row()
+    .text("🏠 Menu Utama", "menu_start");
+
+  try {
+    await bot.api.sendMessage(
+      Number(topup.user_id),
+      "🎉 <b>TOPUP SALDO BERHASIL!</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `🆔 <b>Invoice:</b> <code>${escapeHtml(topup.invoice)}</code>\n` +
+        `➕ <b>Saldo Masuk:</b> ${formatRupiah(addedAmount)}\n` +
+        `💰 <b>Total Saldo Anda:</b> <code>${formatRupiah(newBalance)}</code>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "Saldo siap digunakan untuk transaksi instan!",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  } catch {}
+
+  try {
+    await bot.api.sendMessage(
+      ADMIN_ID,
+      "💵 <b>TOPUP SALDO MASUK (QRIS)!</b>\n\n" +
+        `🆔 <b>Invoice:</b> <code>${escapeHtml(topup.invoice)}</code>\n` +
+        `👤 <b>User:</b> ${escapeHtml(userInfo?.firstName || "User")} (@${userInfo?.username || "-"} | <code>${topup.user_id}</code>)\n` +
+        `💰 <b>Saldo Masuk:</b> ${formatRupiah(addedAmount)}\n` +
+        `🧾 <b>Total Dibayar:</b> ${formatRupiah(Number(topup.total_amount))}\n` +
+        `💳 <b>Saldo User Baru:</b> ${formatRupiah(newBalance)}`,
+      { parse_mode: "HTML" }
+    );
+  } catch {}
 }
 
 async function finalizePaidTopup(bot: Bot, ctx: Context, topup: any): Promise<boolean> {
@@ -160,35 +203,10 @@ async function finalizePaidTopup(bot: Bot, ctx: Context, topup: any): Promise<bo
     return false;
   }
 
-  const kb = new InlineKeyboard()
-    .text("🛍️ Beli Produk", "menu_katalog").primary()
-    .text("💰 Topup Lagi", "menu_topup").primary()
-    .row()
-    .text("🏠 Menu Utama", "menu_start");
-
-  await ctx.reply(
-    "🎉 <b>TOPUP SALDO BERHASIL!</b>\n" +
-      "━━━━━━━━━━━━━━━━━━━━━━\n" +
-      `🆔 <b>Invoice:</b> <code>${escapeHtml(topup.invoice)}</code>\n` +
-      `➕ <b>Saldo Masuk:</b> ${formatRupiah(result.addedAmount)}\n` +
-      `💰 <b>Total Saldo Anda:</b> <code>${formatRupiah(result.newBalance)}</code>\n` +
-      "━━━━━━━━━━━━━━━━━━━━━━\n" +
-      "Saldo siap digunakan untuk transaksi instan!",
-    { parse_mode: "HTML", reply_markup: kb }
-  );
-
-  try {
-    await bot.api.sendMessage(
-      ADMIN_ID,
-      "💵 <b>TOPUP SALDO MASUK (QRIS)!</b>\n\n" +
-        `🆔 <b>Invoice:</b> <code>${escapeHtml(topup.invoice)}</code>\n` +
-        `👤 <b>User:</b> ${escapeHtml(ctx.from?.first_name || "User")} (@${ctx.from?.username || "-"} | <code>${topup.user_id}</code>)\n` +
-        `💰 <b>Saldo Masuk:</b> ${formatRupiah(result.addedAmount)}\n` +
-        `🧾 <b>Total Dibayar:</b> ${formatRupiah(Number(topup.total_amount))}\n` +
-        `💳 <b>Saldo User Baru:</b> ${formatRupiah(result.newBalance)}`,
-      { parse_mode: "HTML" }
-    );
-  } catch {}
+  await notifyTopupCredited(bot, topup, result.addedAmount, result.newBalance, {
+    firstName: ctx.from?.first_name,
+    username: ctx.from?.username,
+  });
 
   return true;
 }
@@ -198,10 +216,10 @@ export async function handleTopupCustomInput(ctx: Context, rawText: string): Pro
   const cleaned = rawText.replace(/[^\d]/g, "");
   const amount = Number(cleaned);
 
-  if (!cleaned || !Number.isSafeInteger(amount) || amount < MIN_SIBAGI_AMOUNT || amount > MAX_SIBAGI_AMOUNT) {
+  if (!cleaned || !Number.isSafeInteger(amount) || amount < MIN_QRIS_AMOUNT || amount > MAX_QRIS_AMOUNT) {
     const cancelKb = new InlineKeyboard().text("❌ Batal", "cancel_state").danger();
     await ctx.reply(
-      `⚠️ Format nominal tidak valid.\nMasukkan angka antara <b>${formatRupiah(MIN_SIBAGI_AMOUNT)}</b> sampai <b>${formatRupiah(MAX_SIBAGI_AMOUNT)}</b> (contoh: <code>15000</code>).`,
+      `⚠️ Format nominal tidak valid.\nMasukkan angka antara <b>${formatRupiah(MIN_QRIS_AMOUNT)}</b> sampai <b>${formatRupiah(MAX_QRIS_AMOUNT)}</b> (contoh: <code>15000</code>).`,
       { parse_mode: "HTML", reply_markup: cancelKb }
     );
     return true;
@@ -271,7 +289,7 @@ export function registerTopupHandlers(bot: Bot): void {
     const msg =
       "✏️ <b>INPUT NOMINAL TOPUP</b>\n" +
       "━━━━━━━━━━━━━━━━━━━━━━\n" +
-      `Silakan ketik nominal topup yang diinginkan (minimal <b>${formatRupiah(MIN_SIBAGI_AMOUNT)}</b>, maksimal <b>${formatRupiah(MAX_SIBAGI_AMOUNT)}</b>).\n\n` +
+      `Silakan ketik nominal topup yang diinginkan (minimal <b>${formatRupiah(MIN_QRIS_AMOUNT)}</b>, maksimal <b>${formatRupiah(MAX_QRIS_AMOUNT)}</b>).\n\n` +
       "Contoh: <code>15000</code> atau <code>25000</code>";
     try {
       await ctx.editMessageText(msg, { parse_mode: "HTML", reply_markup: kb });
@@ -309,39 +327,44 @@ export function registerTopupHandlers(bot: Bot): void {
     }
 
     if (topup.status === "CANCELLED" || topup.status === "EXPIRED") {
-      await ctx.reply(`⚠️ Tagihan topup <code>${escapeHtml(topup.invoice)}</code> sudah berstatus <b>${topup.status}</b>.`, {
-        parse_mode: "HTML",
-      });
+      await ctx.reply(
+        `⚠️ Tagihan topup <code>${escapeHtml(topup.invoice)}</code> sudah berstatus <b>${topup.status}</b>.`,
+        { parse_mode: "HTML" }
+      );
       return;
     }
 
+    const orderKey = String(topup.invoice || topup.payment_id);
     let statusRes;
     try {
-      statusRes = await getSibagiPaymentStatus(topup.payment_id);
+      statusRes = await checkCashiStatus(orderKey);
     } catch (err: any) {
-      console.error("getSibagiPaymentStatus error:", err);
-      await ctx.reply("⚠️ Gagal menghubungi server pembayaran. Silakan tekan <b>🔄 Cek Status</b> lagi beberapa detik kemudian.", {
-        parse_mode: "HTML",
-      });
+      console.error("checkCashiStatus topup error:", err);
+      await ctx.reply(
+        "⚠️ Gagal menghubungi server pembayaran. Silakan tekan <b>🔄 Cek Status</b> lagi beberapa detik kemudian.",
+        { parse_mode: "HTML" }
+      );
       return;
     }
 
-    const evalRes = evaluateSibagiStatus(statusRes, String(topup.payment_id), Number(topup.total_amount));
-
-    if (evalRes.isPaid) {
+    if (statusRes.isPaid) {
       await finalizePaidTopup(bot, ctx, topup);
       return;
     }
 
     const isPastExpired = topup.expired_at && new Date(topup.expired_at).getTime() < Date.now();
-    if (evalRes.isExpiredOrFailed || isPastExpired) {
-      await supabase.from("topups").update({ status: "EXPIRED" }).eq("id", topup.id).eq("status", "PENDING");
+    if (statusRes.isExpiredOrFailed || isPastExpired) {
+      await supabase
+        .from("topups")
+        .update({ status: "EXPIRED" })
+        .eq("id", topup.id)
+        .eq("status", "PENDING");
       try {
         await ctx.deleteMessage();
       } catch {}
       const kb = new InlineKeyboard().text("💰 Buat Topup Baru", "menu_topup").primary();
       await ctx.reply(
-        `⌛ <b>Tagihan topup <code>${escapeHtml(topup.invoice)}</code> telah kadaluarsa.</b>\nSilakan buat tagihan topup baru.`,
+        `⌛ <b>Tagihan topup <code>${escapeHtml(topup.invoice)}</code> telah kadaluarsa (melewati batas ${QRIS_EXPIRE_MINUTES} menit).</b>\nSilakan buat tagihan topup baru.`,
         { parse_mode: "HTML", reply_markup: kb }
       );
       return;
@@ -351,7 +374,8 @@ export function registerTopupHandlers(bot: Bot): void {
       "⏳ <b>PEMBAYARAN BELUM TERDETEKSI</b>\n" +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
         `🆔 Invoice: <code>${escapeHtml(topup.invoice)}</code>\n` +
-        `💵 Total Bayar: <b>${formatRupiah(Number(topup.total_amount))}</b>\n\n` +
+        `💵 Total Bayar: <b>${formatRupiah(Number(topup.total_amount))}</b>\n` +
+        `⏳ Berlaku Hingga: ${formatWib(topup.expired_at)}\n\n` +
         "Jika Anda baru saja transfer, tunggu 5–10 detik lalu tekan <b>🔄 Cek Status</b> kembali.",
       { parse_mode: "HTML" }
     );
@@ -379,17 +403,16 @@ export function registerTopupHandlers(bot: Bot): void {
       return;
     }
 
-    // Pengaman ekstra: cek sekali ke Sibagi siapa tahu user sudah telanjur transfer!
+    // Pengaman ekstra: cek sekali sebelum membatalkan siapa tahu user sudah telanjur bayar!
     try {
-      const statusRes = await getSibagiPaymentStatus(topup.payment_id, 6000);
-      const evalRes = evaluateSibagiStatus(statusRes, String(topup.payment_id), Number(topup.total_amount));
-      if (evalRes.isPaid) {
+      const statusRes = await checkCashiStatus(String(topup.invoice || topup.payment_id), {
+        timeoutMs: 6000,
+      });
+      if (statusRes.isPaid) {
         await finalizePaidTopup(bot, ctx, topup);
         return;
       }
-    } catch {
-      // Abaikan error pengecekan cepat, lanjut batalkan
-    }
+    } catch {}
 
     await supabase
       .from("topups")
