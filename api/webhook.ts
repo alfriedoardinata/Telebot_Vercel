@@ -577,7 +577,7 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
 
   await ensureUser(ctx.from);
   const suffix = `${Date.now().toString().slice(-6)}${Math.floor(Math.random() * 90 + 10)}`;
-  const orderId = `TRX-${ctx.from.id}-${suffix}`;
+  const orderId = `TT-TRX-${ctx.from.id}-${suffix}`;
 
   let payment;
   try {
@@ -638,7 +638,7 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     "📌 <b>PETUNJUK BAYAR:</b>\n" +
     "1. Scan QRIS di atas via <b>DANA, GoPay, OVO, ShopeePay, BCA, atau m-Banking</b>.\n" +
-    "2. Produk otomatis dikirim setelah transfer berhasil, atau tekan <b>🔄 Cek Pembayaran</b>.\n" +
+    "2. Setelah transfer berhasil, tekan tombol <b>🔄 Cek Pembayaran</b> di bawah agar produk langsung dikirim.\n" +
     `3. QRIS otomatis kadaluarsa dalam <b>${QRIS_EXPIRE_MINUTES} menit</b> jika belum dibayar.`;
 
   try {
