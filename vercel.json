@@ -1,11 +1,22 @@
 {
   "functions": {
-    "api/webhook.ts": {
+    "api/check-worker.ts": {
+      "maxDuration": 30
+    },
+    "api/telegram.ts": {
+      "maxDuration": 30
+    },
+    "api/cashi-webhook.ts": {
+      "maxDuration": 30
+    },
+    "api/sibagi-cron.ts": {
       "maxDuration": 60
     }
   },
-  "rewrites": [
-    { "source": "/", "destination": "/index.html" },
-    { "source": "/api/webhook", "destination": "/api/webhook" }
+  "crons": [
+    {
+      "path": "/api/sibagi-cron",
+      "schedule": "0 0 * * *"
+    }
   ]
 }
