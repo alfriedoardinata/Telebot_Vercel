@@ -359,7 +359,7 @@ export function registerWarrantyHandlers(bot: Bot): void {
         `📦 <b>Produk:</b> ${escapeHtml(productName)}\n` +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
         "Kirim pengganti dengan salah satu cara:\n" +
-        "1. <b>Paste teks cookie/akun langsung</b> (1 baris = 1 item, otomatis muncul <code>userid|...</code>)\n" +
+        "1. <b>Paste teks cookie/akun langsung</b> (1 baris = 1 item, otomatis muncul <code>userid | ...</code>)\n" +
         "2. <b>Upload file .txt</b> langsung ke chat ini\n\n" +
         "<i>Bot akan langsung mengemas dan mengirimkannya ke pembeli!</i>",
       { parse_mode: "HTML", reply_markup: kb }

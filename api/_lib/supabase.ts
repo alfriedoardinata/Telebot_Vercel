@@ -152,6 +152,39 @@ export async function clearUserState(userId: number): Promise<void> {
   await supabase.from("user_states").delete().eq("user_id", userId);
 }
 
+const BOT_SETTINGS_USER_ID = 0;
+
+export async function getRestockNotifyEnabled(): Promise<boolean> {
+  const { data } = await supabase
+    .from("user_states")
+    .select("payload")
+    .eq("user_id", BOT_SETTINGS_USER_ID)
+    .maybeSingle();
+
+  const payload = (data?.payload as Record<string, any>) || {};
+  // Default ON agar langsung aktif setelah dipasang, bisa di-OFF kapan saja di Panel Admin
+  return payload.notify_restock !== false;
+}
+
+export async function setRestockNotifyEnabled(enabled: boolean): Promise<void> {
+  const { data } = await supabase
+    .from("user_states")
+    .select("payload")
+    .eq("user_id", BOT_SETTINGS_USER_ID)
+    .maybeSingle();
+
+  const currentPayload = (data?.payload as Record<string, any>) || {};
+  await supabase.from("user_states").upsert(
+    {
+      user_id: BOT_SETTINGS_USER_ID,
+      state: "BOT_SETTINGS",
+      payload: { ...currentPayload, notify_restock: enabled },
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "user_id" }
+  );
+}
+
 export async function syncProductStock(productId: number): Promise<number> {
   const { data, error } = await supabase.rpc("sync_product_stock", {
     p_product_id: productId,

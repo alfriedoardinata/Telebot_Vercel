@@ -1,6 +1,6 @@
 /**
  * Mengekstrak userid / SPC_U dari baris cookie Shopee (100% offline, tidak menyentuh server Shopee).
- * Jika ditemukan dan baris belum memiliki prefix `...|`, otomatis diformat menjadi `userid|cookie`.
+ * Jika ditemukan dan baris belum memiliki prefix `... | `, otomatis diformat menjadi `userid | cookie`.
  * Jika baris bukan cookie Shopee (tidak ada userid/SPC_U), dikembalikan apa adanya.
  */
 export function extractShopeeUserId(line: string): string | null {
@@ -20,17 +20,18 @@ export function formatSingleCookieLine(rawLine: string): { line: string; userId:
     return { line: trimmed, userId: null };
   }
 
-  // Cek apakah sudah memiliki prefix sebelum tanda "|" di bagian awal (mis. "13805530635|csrftoken=...")
+  // Cek apakah sudah memiliki prefix sebelum tanda "|" di bagian awal (mis. "13805530635 | csrftoken=...")
   const pipeIdx = trimmed.indexOf("|");
   if (pipeIdx > 0 && pipeIdx <= 64) {
     const beforePipe = trimmed.slice(0, pipeIdx).trim();
     // Jika sebelum "|" tidak mengandung "=", berarti sudah merupakan label/userid prefix
     if (beforePipe.length > 0 && !beforePipe.includes("=")) {
-      return { line: trimmed, userId };
+      const afterPipe = trimmed.slice(pipeIdx + 1).trim();
+      return { line: `${beforePipe} | ${afterPipe}`, userId };
     }
   }
 
-  return { line: `${userId}|${trimmed}`, userId };
+  return { line: `${userId} | ${trimmed}`, userId };
 }
 
 export function formatCookieStockLines(rawLines: string[]): {

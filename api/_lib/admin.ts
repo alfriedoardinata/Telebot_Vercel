@@ -7,14 +7,155 @@ import {
   DeliveryType,
   getActiveProducts,
   getProductById,
+  getRestockNotifyEnabled,
+  Product,
+  setRestockNotifyEnabled,
   setUserState,
   supabase,
   syncProductStock,
   UserState,
 } from "./supabase.js";
 
-function buildAdminPanelKeyboard(): InlineKeyboard {
-  return new InlineKeyboard()
+const BROADCAST_CHUNK_LIMIT = 800;
+const BROADCAST_CONCURRENCY = 25;
+const BROADCAST_BATCH_INTERVAL_MS = 1050;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function getProductIconAndUnit(productName: string): { icon: string; unit: string } {
+  const lower = productName.toLowerCase();
+  if (lower.includes("cookie")) return { icon: "🍪", unit: "cookie" };
+  if (lower.includes("fp") || lower.includes("fingerprint")) return { icon: "🧬", unit: "FP" };
+  return { icon: "📦", unit: "item" };
+}
+
+function buildRestockMessage(product: Product, addedQty: number, totalStock: number): {
+  html: string;
+  keyboard: InlineKeyboard;
+} {
+  const { icon, unit } = getProductIconAndUnit(product.name);
+  const html =
+    `${icon} <b>STOK ${escapeHtml(product.name.toUpperCase())} BARU</b>\n` +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    `📦 <b>Masuk:</b> +${addedQty} ${unit}\n` +
+    `🗄️ <b>Total stok:</b> ${totalStock}\n` +
+    `💰 <b>Harga:</b> ${formatRupiah(product.price)}/${unit}\n\n` +
+    "🛒 <b>Cara beli:</b>\n" +
+    `/katalog → ${icon} ${escapeHtml(product.name)}\n\n` +
+    "<i>Stok terbatas — siapa cepat dia dapat.</i>";
+
+  const keyboard = new InlineKeyboard()
+    .text(`🛒 Beli ${product.name}`, `detail_${product.id}`).primary();
+
+  return { html, keyboard };
+}
+
+async function sendBroadcastMessageSafe(
+  bot: Bot,
+  uid: number,
+  htmlText: string,
+  replyMarkup?: InlineKeyboard
+): Promise<boolean> {
+  const opts: any = { parse_mode: "HTML" };
+  if (replyMarkup) opts.reply_markup = replyMarkup;
+
+  try {
+    await bot.api.sendMessage(uid, htmlText, opts);
+    return true;
+  } catch (err: any) {
+    const retryAfter = Number(err?.parameters?.retry_after || 0);
+    if (retryAfter > 0 && retryAfter <= 10) {
+      await sleep((retryAfter + 0.5) * 1000);
+      try {
+        await bot.api.sendMessage(uid, htmlText, opts);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+}
+
+async function dispatchRestockBroadcast(
+  bot: Bot,
+  ctx: Context,
+  product: Product,
+  addedQty: number,
+  totalStock: number
+): Promise<void> {
+  if (!ctx.from || addedQty <= 0) return;
+  const { html, keyboard } = buildRestockMessage(product, addedQty, totalStock);
+
+  const { data: users } = await supabase
+    .from("users")
+    .select("user_id")
+    .gt("user_id", 0)
+    .order("user_id", { ascending: true })
+    .limit(BROADCAST_CHUNK_LIMIT);
+
+  const ids = (users || []).map((u: any) => Number(u.user_id)).filter((id) => id > 0);
+  if (ids.length === 0) return;
+
+  let sent = 0;
+  let failed = 0;
+
+  for (let i = 0; i < ids.length; i += BROADCAST_CONCURRENCY) {
+    const batchStart = Date.now();
+    const batch = ids.slice(i, i + BROADCAST_CONCURRENCY);
+    const results = await Promise.all(
+      batch.map((uid) => sendBroadcastMessageSafe(bot, uid, html, keyboard))
+    );
+    for (const ok of results) {
+      if (ok) sent++;
+      else failed++;
+    }
+    if (i + BROADCAST_CONCURRENCY < ids.length) {
+      const waitMs = BROADCAST_BATCH_INTERVAL_MS - (Date.now() - batchStart);
+      if (waitMs > 0) await sleep(waitMs);
+    }
+  }
+
+  const lastUserId = ids[ids.length - 1];
+  const { count: remainingCount } = await supabase
+    .from("users")
+    .select("*", { count: "exact", head: true })
+    .gt("user_id", lastUserId);
+  const remaining = remainingCount || 0;
+
+  if (remaining > 0) {
+    await setUserState(ctx.from.id, "ADM_BROADCAST_NEXT", {
+      raw_html: html,
+      restock_product_id: product.id,
+      restock_product_name: product.name,
+      last_user_id: lastUserId,
+      total_target: ids.length + remaining,
+      total_sent: sent,
+      total_failed: failed,
+      total_processed: ids.length,
+    });
+    const nextChunk = Math.min(BROADCAST_CHUNK_LIMIT, remaining);
+    const kb = new InlineKeyboard()
+      .text(`▶️ Lanjut Kirim Notif (${nextChunk} User)`, "adm_bc_next").success()
+      .row()
+      .text("🛑 Hentikan", "adm_cancel_state").danger();
+
+    await ctx.reply(
+      `📣 <b>Notif Stok Masuk Tahap 1 Terkirim!</b>\n` +
+        `✅ Berhasil: <b>${sent}</b> • ❌ Gagal: <b>${failed}</b> • ⏳ Sisa: <b>${remaining} user</b>`,
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+    return;
+  }
+
+  await ctx.reply(
+    `📣 <b>Notifikasi Stok Masuk Terkirim ke Pengguna!</b>\n` +
+      `✅ Berhasil: <b>${sent}</b> • ❌ Gagal / Blokir: <b>${failed}</b>`,
+    { parse_mode: "HTML" }
+  );
+}
+
+function buildAdminPanelKeyboard(restockNotifyOn: boolean): InlineKeyboard {
+  const kb = new InlineKeyboard()
     .text("➕ Tambah Produk", "adm_add_prod").success()
     .text("✏️ Edit Produk", "adm_edit_prod_list").primary()
     .row()
@@ -24,11 +165,21 @@ function buildAdminPanelKeyboard(): InlineKeyboard {
     .text("🗑️ Hapus Produk", "adm_del_prod_list").danger()
     .text("💳 Tambah Saldo User", "adm_add_saldo").success()
     .row()
-    .text("📢 Broadcast", "adm_broadcast").primary()
+    .text("📢 Broadcast", "adm_broadcast").primary();
+
+  if (restockNotifyOn) {
+    kb.text("🔔 Notif Stok: ON", "adm_toggle_restock_notif").success();
+  } else {
+    kb.text("🔕 Notif Stok: OFF", "adm_toggle_restock_notif");
+  }
+
+  kb.row()
     .text("📋 Daftar Produk", "adm_list_prod")
-    .row()
     .text("🔄 Segarkan", "adm_panel")
+    .row()
     .text("🏠 Menu Utama", "menu_start");
+
+  return kb;
 }
 
 function getTodayStartWibIso(): string {
@@ -50,7 +201,7 @@ export async function showAdminPanel(ctx: Context, edit = false): Promise<void> 
 
   const todayIso = getTodayStartWibIso();
 
-  const [usersRes, todayTrxRes, products] = await Promise.all([
+  const [usersRes, todayTrxRes, products, restockNotifyOn] = await Promise.all([
     supabase.from("users").select("balance"),
     supabase
       .from("transactions")
@@ -58,6 +209,7 @@ export async function showAdminPanel(ctx: Context, edit = false): Promise<void> 
       .eq("status", "SELESAI")
       .gte("created_at", todayIso),
     getActiveProducts(),
+    getRestockNotifyEnabled(),
   ]);
 
   const userRows = usersRes.data || [];
@@ -83,16 +235,19 @@ export async function showAdminPanel(ctx: Context, edit = false): Promise<void> 
     `💳 <b>Total Saldo Beredar:</b> ${formatRupiah(totalBalance)}\n` +
     `📈 <b>Transaksi Hari Ini:</b> ${todayCount} sukses (${formatRupiah(todayOmzet)})\n` +
     `📦 <b>Produk Aktif:</b> ${products.length} produk\n` +
+    `🔔 <b>Notif Stok Masuk:</b> ${restockNotifyOn ? "<b>ON ✅</b>" : "<b>OFF 🔕</b>"}\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `⚠️ <b>Perlu Restock (≤ 3):</b>\n${lowStockText}\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     "<i>Command cepat:</i> <code>/tambahproduk</code>, <code>/tambahstok</code>, <code>/kurangstok</code>, <code>/hapusstok</code>, <code>/setstok</code>, <code>/hapusproduk</code>, <code>/addsaldo</code>";
 
+  const panelKb = buildAdminPanelKeyboard(restockNotifyOn);
+
   if (edit) {
     try {
       await ctx.editMessageText(text, {
         parse_mode: "HTML",
-        reply_markup: buildAdminPanelKeyboard(),
+        reply_markup: panelKb,
       });
       return;
     } catch {}
@@ -100,7 +255,7 @@ export async function showAdminPanel(ctx: Context, edit = false): Promise<void> 
 
   await ctx.reply(text, {
     parse_mode: "HTML",
-    reply_markup: buildAdminPanelKeyboard(),
+    reply_markup: panelKb,
   });
 }
 
@@ -557,9 +712,14 @@ export async function handleAdminStateInput(
         const { added, totalStock, extractedUserIds } = await insertStockLines(product.id, lines);
         await clearUserState(ctx.from.id);
 
+        const restockNotifyOn = await getRestockNotifyEnabled();
         const kb = new InlineKeyboard()
           .text("📦 Tambah Stok Lagi", `adm_stock_prod_${product.id}`).primary()
           .text("⚙️ Panel Admin", "adm_panel");
+
+        if (!restockNotifyOn && added > 0) {
+          kb.row().text("📣 Kirim Notif Stok Ini Sekarang", `adm_notify_restock_${product.id}_${added}`).success();
+        }
 
         await ctx.reply(
           "✅ <b>STOK BERHASIL DITAMBAHKAN!</b>\n" +
@@ -567,9 +727,14 @@ export async function handleAdminStateInput(
             `📦 <b>Produk:</b> ${escapeHtml(product.name)} (#${product.id})\n` +
             `➕ <b>Ditambahkan:</b> ${added} item\n` +
             `📊 <b>Total Stok Aktif Sekarang:</b> <b>${totalStock} item</b>` +
-            summarizeUserIds(extractedUserIds),
+            summarizeUserIds(extractedUserIds) +
+            `\n🔔 <b>Notif Otomatis:</b> ${restockNotifyOn ? "ON (sedang mengirim ke user...)" : "OFF"}`,
           { parse_mode: "HTML", reply_markup: kb }
         );
+
+        if (restockNotifyOn && added > 0) {
+          await dispatchRestockBroadcast(bot, ctx, product, added, totalStock);
+        }
       } catch (err: any) {
         await ctx.reply(`❌ Gagal menambah stok: ${escapeHtml(err.message)}`, {
           parse_mode: "HTML",
@@ -607,18 +772,32 @@ export async function handleAdminStateInput(
       await supabase.from("products").update({ stock: newStock }).eq("id", product.id);
       await clearUserState(ctx.from.id);
 
+      const addedManual = Math.max(0, newStock - product.stock);
+      const restockNotifyOn = await getRestockNotifyEnabled();
+
       const kb = new InlineKeyboard()
         .text("📦 Ubah Stok Lagi", `adm_stock_prod_${product.id}`).primary()
         .text("⚙️ Panel Admin", "adm_panel");
+
+      if (!restockNotifyOn && addedManual > 0) {
+        kb.row().text("📣 Kirim Notif Stok Ini Sekarang", `adm_notify_restock_${product.id}_${addedManual}`).success();
+      }
 
       await ctx.reply(
         "✅ <b>STOK MANUAL DIPERBARUI!</b>\n" +
           "━━━━━━━━━━━━━━━━━━━━━━\n" +
           `📦 <b>Produk:</b> ${escapeHtml(product.name)} (#${product.id})\n` +
           `📊 <b>Stok Sebelumnya:</b> ${product.stock} item\n` +
-          `📊 <b>Stok Sekarang:</b> <b>${newStock} item</b>`,
+          `📊 <b>Stok Sekarang:</b> <b>${newStock} item</b>` +
+          (addedManual > 0
+            ? `\n🔔 <b>Notif Otomatis:</b> ${restockNotifyOn ? "ON (sedang mengirim ke user...)" : "OFF"}`
+            : ""),
         { parse_mode: "HTML", reply_markup: kb }
       );
+
+      if (restockNotifyOn && addedManual > 0) {
+        await dispatchRestockBroadcast(bot, ctx, product, addedManual, newStock);
+      }
       return true;
     }
 
@@ -899,11 +1078,18 @@ export function registerAdminHandlers(bot: Bot): void {
     }
     try {
       const { added, totalStock, extractedUserIds } = await insertStockLines(product.id, lines);
+      const restockNotifyOn = await getRestockNotifyEnabled();
+      const kb = !restockNotifyOn && added > 0
+        ? new InlineKeyboard().text("📣 Kirim Notif Stok Ini Sekarang", `adm_notify_restock_${product.id}_${added}`).success()
+        : undefined;
       await ctx.reply(
         `✅ Berhasil tambah <b>${added} stok</b> ke <b>${escapeHtml(product.name)}</b>.\n📊 Total stok aktif sekarang: <b>${totalStock} item</b>.` +
           summarizeUserIds(extractedUserIds),
-        { parse_mode: "HTML" }
+        { parse_mode: "HTML", reply_markup: kb }
       );
+      if (restockNotifyOn && added > 0) {
+        await dispatchRestockBroadcast(bot, ctx, product, added, totalStock);
+      }
     } catch (err: any) {
       await ctx.reply(`❌ Gagal: ${escapeHtml(err.message)}`, { parse_mode: "HTML" });
     }
@@ -1012,11 +1198,18 @@ export function registerAdminHandlers(bot: Bot): void {
       try {
         const content = await downloadTelegramTextFile(ctx.message.document.file_id, bot);
         const { added, totalStock, extractedUserIds } = await insertStockLines(product.id, content.split(/\r?\n/));
+        const restockNotifyOn = await getRestockNotifyEnabled();
+        const kb = !restockNotifyOn && added > 0
+          ? new InlineKeyboard().text("📣 Kirim Notif Stok Ini Sekarang", `adm_notify_restock_${product.id}_${added}`).success()
+          : undefined;
         await ctx.reply(
           `✅ File berhasil dibaca! Ditambahkan <b>${added} stok</b> ke <b>${escapeHtml(product.name)}</b>.\n📊 Total stok sekarang: <b>${totalStock} item</b>.` +
             summarizeUserIds(extractedUserIds),
-          { parse_mode: "HTML" }
+          { parse_mode: "HTML", reply_markup: kb }
         );
+        if (restockNotifyOn && added > 0) {
+          await dispatchRestockBroadcast(bot, ctx, product, added, totalStock);
+        }
       } catch (err: any) {
         await ctx.reply(`❌ Gagal memproses file: ${escapeHtml(err.message)}`, { parse_mode: "HTML" });
       }
@@ -1470,33 +1663,38 @@ export function registerAdminHandlers(bot: Bot): void {
     );
   });
 
-  // --- Broadcast Hybrid (<= 800 langsung 1x klik, > 800 kursor batch per 800 user) ---
-  const BROADCAST_CHUNK_LIMIT = 800;
-  const BROADCAST_CONCURRENCY = 25;
-  const BROADCAST_BATCH_INTERVAL_MS = 1050;
-
-  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-  async function sendBroadcastMessageSafe(uid: number, htmlText: string): Promise<boolean> {
+  // --- Toggle ON/OFF Notifikasi Stok Masuk ---
+  bot.callbackQuery("adm_toggle_restock_notif", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    const current = await getRestockNotifyEnabled();
+    const nextVal = !current;
+    await setRestockNotifyEnabled(nextVal);
     try {
-      await bot.api.sendMessage(uid, htmlText, { parse_mode: "HTML" });
-      return true;
-    } catch (err: any) {
-      // Auto-retry 1x jika terkena rate-limit Telegram (429 Too Many Requests)
-      const retryAfter = Number(err?.parameters?.retry_after || 0);
-      if (retryAfter > 0 && retryAfter <= 10) {
-        await sleep((retryAfter + 0.5) * 1000);
-        try {
-          await bot.api.sendMessage(uid, htmlText, { parse_mode: "HTML" });
-          return true;
-        } catch {
-          return false;
-        }
-      }
-      return false;
-    }
-  }
+      await ctx.answerCallbackQuery({
+        text: nextVal
+          ? "🔔 Notifikasi Stok Masuk: ON (otomatis kirim ke semua user)"
+          : "🔕 Notifikasi Stok Masuk: OFF (tambah stok tanpa notif ke user)",
+        show_alert: true,
+      });
+    } catch {}
+    await showAdminPanel(ctx, true);
+  });
 
+  bot.callbackQuery(/^adm_notify_restock_(\d+)_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    const productId = Number(ctx.match[1]);
+    const addedQty = Number(ctx.match[2]);
+    const product = await getProductById(productId);
+    if (!product || !product.is_active) {
+      return ctx.answerCallbackQuery({ text: "Produk tidak ditemukan.", show_alert: true });
+    }
+    try {
+      await ctx.answerCallbackQuery({ text: "📣 Mengirim notifikasi stok masuk..." });
+    } catch {}
+    await dispatchRestockBroadcast(bot, ctx, product, addedQty, product.stock);
+  });
+
+  // --- Broadcast Hybrid (<= 800 langsung 1x klik, > 800 kursor batch per 800 user) ---
   async function executeBroadcastChunk(ctx: Context, expectedState: "ADM_BROADCAST_CONFIRM" | "ADM_BROADCAST_NEXT") {
     if (!ctx.from || !isAdmin(ctx.from.id)) {
       return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
@@ -1511,7 +1709,7 @@ export function registerAdminHandlers(bot: Bot): void {
       .select("payload")
       .maybeSingle();
 
-    if (!locked || !locked.payload?.message) {
+    if (!locked || (!locked.payload?.message && !locked.payload?.raw_html)) {
       return ctx.answerCallbackQuery({
         text: "Sesi broadcast sudah berjalan atau berakhir.",
         show_alert: true,
@@ -1519,7 +1717,10 @@ export function registerAdminHandlers(bot: Bot): void {
     }
 
     const payload = locked.payload as Record<string, any>;
-    const message = String(payload.message);
+    const rawHtml = payload.raw_html ? String(payload.raw_html) : null;
+    const message = payload.message ? String(payload.message) : "";
+    const restockProductId = payload.restock_product_id ? Number(payload.restock_product_id) : null;
+    const restockProductName = payload.restock_product_name ? String(payload.restock_product_name) : null;
     const lastUserId = Number(payload.last_user_id || 0);
     const totalTarget = Number(payload.total_target || 0);
     let totalSent = Number(payload.total_sent || 0);
@@ -1549,10 +1750,16 @@ export function registerAdminHandlers(bot: Bot): void {
     const ids = (users || []).map((u: any) => Number(u.user_id)).filter((id) => id > 0);
 
     const formatted =
+      rawHtml ||
       "📢 <b>PENGUMUMAN TOKO TUMBAL</b>\n" +
-      "━━━━━━━━━━━━━━━━━━━━━━\n" +
-      `${escapeHtml(message)}\n` +
-      "━━━━━━━━━━━━━━━━━━━━━━";
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `${escapeHtml(message)}\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━";
+
+    const replyMarkup =
+      restockProductId && restockProductName
+        ? new InlineKeyboard().text(`🛒 Beli ${restockProductName}`, `detail_${restockProductId}`).primary()
+        : undefined;
 
     let chunkSent = 0;
     let chunkFailed = 0;
@@ -1560,7 +1767,9 @@ export function registerAdminHandlers(bot: Bot): void {
     for (let i = 0; i < ids.length; i += BROADCAST_CONCURRENCY) {
       const batchStart = Date.now();
       const batch = ids.slice(i, i + BROADCAST_CONCURRENCY);
-      const results = await Promise.all(batch.map((uid) => sendBroadcastMessageSafe(uid, formatted)));
+      const results = await Promise.all(
+        batch.map((uid) => sendBroadcastMessageSafe(bot, uid, formatted, replyMarkup))
+      );
       for (const ok of results) {
         if (ok) chunkSent++;
         else chunkFailed++;
@@ -1588,7 +1797,8 @@ export function registerAdminHandlers(bot: Bot): void {
 
     if (remaining > 0 && ids.length > 0) {
       await setUserState(ctx.from.id, "ADM_BROADCAST_NEXT", {
-        message,
+        ...(rawHtml ? { raw_html: rawHtml } : { message }),
+        ...(restockProductId ? { restock_product_id: restockProductId, restock_product_name: restockProductName } : {}),
         last_user_id: newLastUserId,
         total_target: Math.max(totalTarget, totalProcessed + remaining),
         total_sent: totalSent,
