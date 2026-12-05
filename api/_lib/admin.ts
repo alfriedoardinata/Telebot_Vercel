@@ -1,5 +1,6 @@
 import { Bot, Context, InlineKeyboard } from "grammy";
 import { BOT_TOKEN, escapeHtml, formatRupiah, isAdmin } from "./config.js";
+import { formatCookieStockLines, summarizeUserIds } from "./cookieFormat.js";
 import {
   adminAddUserBalance,
   clearUserState,
@@ -126,16 +127,17 @@ async function addProductRecord(
   return data;
 }
 
-async function insertStockLines(productId: number, rawLines: string[]): Promise<{ added: number; totalStock: number }> {
-  const cleaned = rawLines
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+async function insertStockLines(
+  productId: number,
+  rawLines: string[]
+): Promise<{ added: number; totalStock: number; extractedUserIds: string[] }> {
+  const { formattedLines, extractedUserIds } = formatCookieStockLines(rawLines);
 
-  if (cleaned.length === 0) {
+  if (formattedLines.length === 0) {
     throw new Error("Tidak ada baris stok yang valid.");
   }
 
-  const rows = cleaned.map((account_data) => ({
+  const rows = formattedLines.map((account_data) => ({
     product_id: productId,
     account_data,
     is_used: false,
@@ -149,10 +151,10 @@ async function insertStockLines(productId: number, rawLines: string[]): Promise<
   }
 
   const totalStock = await syncProductStock(productId);
-  return { added: cleaned.length, totalStock };
+  return { added: formattedLines.length, totalStock, extractedUserIds };
 }
 
-async function downloadTelegramTextFile(fileId: string, bot: Bot): Promise<string> {
+export async function downloadTelegramTextFile(fileId: string, bot: Bot): Promise<string> {
   const file = await bot.api.getFile(fileId);
   if (!file.file_path) throw new Error("File path Telegram tidak tersedia");
   const url = `https://api.telegram.org/file/bot${BOT_TOKEN}/${file.file_path}`;
@@ -552,7 +554,7 @@ export async function handleAdminStateInput(
 
       try {
         const lines = rawContent.split(/\r?\n/);
-        const { added, totalStock } = await insertStockLines(product.id, lines);
+        const { added, totalStock, extractedUserIds } = await insertStockLines(product.id, lines);
         await clearUserState(ctx.from.id);
 
         const kb = new InlineKeyboard()
@@ -564,7 +566,8 @@ export async function handleAdminStateInput(
             "━━━━━━━━━━━━━━━━━━━━━━\n" +
             `📦 <b>Produk:</b> ${escapeHtml(product.name)} (#${product.id})\n` +
             `➕ <b>Ditambahkan:</b> ${added} item\n` +
-            `📊 <b>Total Stok Aktif Sekarang:</b> <b>${totalStock} item</b>`,
+            `📊 <b>Total Stok Aktif Sekarang:</b> <b>${totalStock} item</b>` +
+            summarizeUserIds(extractedUserIds),
           { parse_mode: "HTML", reply_markup: kb }
         );
       } catch (err: any) {
@@ -895,9 +898,10 @@ export function registerAdminHandlers(bot: Bot): void {
       return ctx.reply("⚠️ Produk dengan ID tersebut tidak ditemukan.");
     }
     try {
-      const { added, totalStock } = await insertStockLines(product.id, lines);
+      const { added, totalStock, extractedUserIds } = await insertStockLines(product.id, lines);
       await ctx.reply(
-        `✅ Berhasil tambah <b>${added} stok</b> ke <b>${escapeHtml(product.name)}</b>.\n📊 Total stok aktif sekarang: <b>${totalStock} item</b>.`,
+        `✅ Berhasil tambah <b>${added} stok</b> ke <b>${escapeHtml(product.name)}</b>.\n📊 Total stok aktif sekarang: <b>${totalStock} item</b>.` +
+          summarizeUserIds(extractedUserIds),
         { parse_mode: "HTML" }
       );
     } catch (err: any) {
@@ -1007,9 +1011,10 @@ export function registerAdminHandlers(bot: Bot): void {
       }
       try {
         const content = await downloadTelegramTextFile(ctx.message.document.file_id, bot);
-        const { added, totalStock } = await insertStockLines(product.id, content.split(/\r?\n/));
+        const { added, totalStock, extractedUserIds } = await insertStockLines(product.id, content.split(/\r?\n/));
         await ctx.reply(
-          `✅ File berhasil dibaca! Ditambahkan <b>${added} stok</b> ke <b>${escapeHtml(product.name)}</b>.\n📊 Total stok sekarang: <b>${totalStock} item</b>.`,
+          `✅ File berhasil dibaca! Ditambahkan <b>${added} stok</b> ke <b>${escapeHtml(product.name)}</b>.\n📊 Total stok sekarang: <b>${totalStock} item</b>.` +
+            summarizeUserIds(extractedUserIds),
           { parse_mode: "HTML" }
         );
       } catch (err: any) {

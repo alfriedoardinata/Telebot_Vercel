@@ -150,6 +150,8 @@ export async function fulfillPaidOrder(
 
     const afterOrderKb = new InlineKeyboard()
       .text("🛍️ Beli Lagi", "menu_katalog").primary()
+      .text("🛡️ Claim Garansi", `claim_trx_${trx.id}`).primary()
+      .row()
       .text("🏠 Menu Utama", "menu_start");
 
     await bot.api.sendDocument(trx.user_id, new InputFile(fileBuffer, `${namaFile}_TRX${trx.id}.txt`), {

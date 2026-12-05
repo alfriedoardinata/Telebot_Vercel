@@ -36,6 +36,11 @@ import {
 } from "./_lib/ui.js";
 import { handleTopupCustomInput, registerTopupHandlers } from "./_lib/topup.js";
 import { handleAdminStateInput, registerAdminHandlers } from "./_lib/admin.js";
+import {
+  handleAdminClaimInput,
+  handleBuyerClaimInput,
+  registerWarrantyHandlers,
+} from "./_lib/warranty.js";
 
 const bot = new Bot(BOT_TOKEN);
 
@@ -162,6 +167,7 @@ async function showRiwayatPesanan(ctx: Context, edit = false): Promise<void> {
     .text("🛍️ Pesanan (Aktif)", "menu_riwayat").primary()
     .text("💰 Riwayat Topup", "menu_riwayat_topup")
     .row()
+    .text("🛡️ Claim Garansi", "menu_garansi").primary()
     .text("🔙 Kembali ke Menu", "menu_start");
 
   let teks: string;
@@ -887,16 +893,31 @@ bot.callbackQuery("menu_admin", async (ctx) => {
   }
 });
 
-// ==================== 7. REGISTER MODUL TOPUP & ADMIN ====================
+// ==================== 7. REGISTER MODUL TOPUP, GARANSI & ADMIN ====================
 registerTopupHandlers(bot);
+registerWarrantyHandlers(bot);
 registerAdminHandlers(bot);
 
 // ==================== 8. ROUTER STATE INPUT ====================
 bot.on("message:document", async (ctx) => {
   if (!ctx.from) return;
   const userState = await getUserState(ctx.from.id);
-  if (userState && isAdmin(ctx.from.id)) {
+  if (!userState) return;
+  if (isAdmin(ctx.from.id)) {
+    if (userState.state.startsWith("ADM_CLAIM_")) {
+      await handleAdminClaimInput(bot, ctx, userState);
+      return;
+    }
     await handleAdminStateInput(bot, ctx, userState);
+  }
+});
+
+bot.on("message:photo", async (ctx) => {
+  if (!ctx.from) return;
+  const userState = await getUserState(ctx.from.id);
+  if (!userState) return;
+  if (userState.state === "AWAITING_CLAIM_REASON") {
+    await handleBuyerClaimInput(bot, ctx, userState);
   }
 });
 
@@ -913,6 +934,11 @@ bot.on("message:text", async (ctx) => {
 
   if (userState.state === "AWAITING_TOPUP_AMOUNT") {
     await handleTopupCustomInput(ctx, text);
+    return;
+  }
+
+  if (userState.state === "AWAITING_CLAIM_REASON") {
+    await handleBuyerClaimInput(bot, ctx, userState);
     return;
   }
 
@@ -937,6 +963,11 @@ bot.on("message:text", async (ctx) => {
 
     await clearUserState(ctx.from.id);
     await showCheckoutPaymentOptions(ctx, product.id, qty, false);
+    return;
+  }
+
+  if (userState.state.startsWith("ADM_CLAIM_") && isAdmin(ctx.from.id)) {
+    await handleAdminClaimInput(bot, ctx, userState);
     return;
   }
 
