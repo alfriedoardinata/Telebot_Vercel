@@ -1,8 +1,136 @@
 import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
 import { ADMIN_ID, ADMIN_URL, ADMIN_USERNAME, escapeHtml, formatRupiah, isAdmin } from "./config.js";
-import { formatCookieStockLines, summarizeUserIds } from "./cookieFormat.js";
+import { extractShopeeUserId, formatCookieStockLines, summarizeUserIds } from "./cookieFormat.js";
 import { downloadTelegramTextFile } from "./admin.js";
-import { clearUserState, setUserState, supabase, UserState } from "./supabase.js";
+import { clearUserState, getProductById, setUserState, supabase, syncProductStock, UserState } from "./supabase.js";
+
+async function fulfillWarrantyFromStock(
+  bot: Bot,
+  ctx: Context,
+  params: {
+    trxId: number;
+    targetUserId: number;
+    productId: number;
+    productName: string;
+    qty: number;
+  }
+): Promise<boolean> {
+  const { trxId, targetUserId, productId, productName, qty } = params;
+
+  const { data: candidateItems } = await supabase
+    .from("product_stocks")
+    .select("id, account_data")
+    .eq("product_id", productId)
+    .eq("is_used", false)
+    .order("id", { ascending: true })
+    .limit(qty);
+
+  if (!candidateItems || candidateItems.length < qty) {
+    const avail = candidateItems?.length || 0;
+    const kb = new InlineKeyboard()
+      .text("📤 Kirim Pengganti Manual", `adm_claim_send_${trxId}_${targetUserId}`).primary()
+      .row()
+      .text("⚙️ Panel Admin", "adm_panel");
+    await ctx.reply(
+      `⚠️ <b>Stok tidak mencukupi!</b>\nStok tersedia untuk <b>${escapeHtml(productName)}</b> hanya <b>${avail} item</b> (diminta ${qty} item).`,
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+    return false;
+  }
+
+  const candidateIds = candidateItems.map((i: any) => i.id);
+  const { data: claimedItems } = await supabase
+    .from("product_stocks")
+    .update({ is_used: true })
+    .in("id", candidateIds)
+    .eq("is_used", false)
+    .select("id, account_data");
+
+  if (!claimedItems || claimedItems.length < qty) {
+    if (claimedItems && claimedItems.length > 0) {
+      await supabase
+        .from("product_stocks")
+        .update({ is_used: false })
+        .in(
+          "id",
+          claimedItems.map((i: any) => i.id)
+        );
+    }
+    await ctx.reply("⚠️ Sebagian stok baru saja terambil oleh transaksi bersamaan. Silakan coba lagi.");
+    return false;
+  }
+
+  const lines = claimedItems.map((item: any) => String(item.account_data).trim());
+  const extractedUserIds = lines
+    .map((l) => extractShopeeUserId(l))
+    .filter((u): u is string => Boolean(u));
+
+  const fileBuffer = Buffer.from(lines.join("\n"), "utf-8");
+  const safeProd = productName.replace(/[^a-zA-Z0-9_-]+/g, "_");
+  const fileName = `Garansi_${safeProd}_TRX${trxId}.txt`;
+
+  const buyerKb = new InlineKeyboard()
+    .text("🛍️ Beli Lagi", "menu_katalog").primary()
+    .text("🏠 Menu Utama", "menu_start");
+
+  try {
+    await bot.api.sendDocument(targetUserId, new InputFile(fileBuffer, fileName), {
+      caption:
+        `🛡️ <b>CLAIM GARANSI DISETUJUI — #TRX-${trxId}</b>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `📦 <b>Produk:</b> ${escapeHtml(productName)}\n` +
+        `🔢 <b>Jumlah Pengganti:</b> ${claimedItems.length} item\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "✅ Berkas pengganti garansi terlampir pada file <b>.txt</b> di atas. Terima kasih telah berbelanja!",
+      parse_mode: "HTML",
+      reply_markup: buyerKb,
+    });
+  } catch (err: any) {
+    // Rollback stok agar tidak hilang jika gagal kirim ke pembeli (misal bot diblokir user)
+    await supabase
+      .from("product_stocks")
+      .update({ is_used: false })
+      .in(
+        "id",
+        claimedItems.map((i: any) => i.id)
+      );
+    await syncProductStock(productId);
+    await ctx.reply(
+      `❌ Gagal mengirim file ke pembeli (<code>${targetUserId}</code>): <code>${escapeHtml(err?.message || String(err))}</code>\n\n` +
+        "↩️ <i>Stok sudah dikembalikan otomatis ke database.</i>",
+      { parse_mode: "HTML" }
+    );
+    return false;
+  }
+
+  const remainingStock = await syncProductStock(productId);
+
+  const adminDoneKb = new InlineKeyboard().text("⚙️ Panel Admin", "adm_panel").primary();
+  await ctx.reply(
+    "✅ <b>PENGGANTI GARANSI DIKIRIM DARI STOK!</b>\n" +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `🆔 <b>Invoice:</b> #TRX-${trxId}\n` +
+      `👤 <b>ID Pembeli:</b> <code>${targetUserId}</code>\n` +
+      `📦 <b>Produk:</b> ${escapeHtml(productName)}\n` +
+      `📤 <b>Diambil dari Stok:</b> ${claimedItems.length} item (${escapeHtml(fileName)})\n` +
+      `📊 <b>Sisa Stok Sekarang:</b> <b>${remainingStock} item</b>` +
+      summarizeUserIds(extractedUserIds),
+    { parse_mode: "HTML", reply_markup: adminDoneKb }
+  );
+
+  if (remainingStock <= 3) {
+    try {
+      await bot.api.sendMessage(
+        ADMIN_ID,
+        "⚠️ <b>PERINGATAN STOK MENIPIS!</b>\n\n" +
+          `Stok untuk <b>${escapeHtml(productName)}</b> tersisa <b>${remainingStock} item</b>.`,
+        { parse_mode: "HTML" }
+      );
+    } catch {}
+  }
+
+  return true;
+}
 
 export async function showWarrantyOrderList(ctx: Context, edit = false): Promise<void> {
   if (!ctx.from) return;
@@ -82,7 +210,9 @@ export async function handleBuyerClaimInput(
     `📝 <b>Kendala Pembeli:</b>\n${escapeHtml(reasonText || "(Melampirkan foto bukti)")}`;
 
   const adminKb = new InlineKeyboard()
-    .text("📤 Kirim Pengganti (.txt / Cookie)", `adm_claim_send_${trxId}_${ctx.from.id}`).success()
+    .text("📦 Ambil dari Stok Produk", `adm_claim_stock_${trxId}_${ctx.from.id}`).success()
+    .row()
+    .text("📤 Kirim Manual (.txt / Cookie)", `adm_claim_send_${trxId}_${ctx.from.id}`).primary()
     .row()
     .text("❌ Tolak Claim", `adm_claim_reject_${trxId}_${ctx.from.id}`).danger();
 
@@ -132,6 +262,35 @@ export async function handleAdminClaimInput(
   if (!ctx.from || !isAdmin(ctx.from.id)) return false;
 
   const cancelKb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
+
+  if (userState.state === "ADM_CLAIM_STOCK_QTY") {
+    const trxId = Number(userState.payload?.trx_id);
+    const targetUserId = Number(userState.payload?.target_user_id);
+    const productId = Number(userState.payload?.product_id);
+    const productName = String(userState.payload?.product_name || "Produk");
+
+    const text = (ctx.message?.text || "").trim();
+    const qty = Number(text.replace(/[^\d]/g, ""));
+    if (!Number.isSafeInteger(qty) || qty <= 0) {
+      await ctx.reply("⚠️ Masukkan angka jumlah stok yang ingin diambil (contoh: <code>2</code>).", {
+        parse_mode: "HTML",
+        reply_markup: cancelKb,
+      });
+      return true;
+    }
+
+    const ok = await fulfillWarrantyFromStock(bot, ctx, {
+      trxId,
+      targetUserId,
+      productId,
+      productName,
+      qty,
+    });
+    if (ok) {
+      await clearUserState(ctx.from.id);
+    }
+    return true;
+  }
 
   if (userState.state === "ADM_CLAIM_SEND") {
     const trxId = Number(userState.payload?.trx_id);
@@ -324,6 +483,131 @@ export function registerWarrantyHandlers(bot: Bot): void {
     } catch {
       await ctx.reply(msg, { parse_mode: "HTML", reply_markup: kb });
     }
+  });
+
+  bot.callbackQuery(/^adm_claim_stock_(\d+)_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) {
+      return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    }
+
+    const trxId = Number(ctx.match[1]);
+    const targetUserId = Number(ctx.match[2]);
+
+    const { data: trx } = await supabase
+      .from("transactions")
+      .select("id, product_id, quantity")
+      .eq("id", trxId)
+      .maybeSingle();
+
+    if (!trx || !trx.product_id) {
+      return ctx.answerCallbackQuery({ text: "Data transaksi tidak ditemukan.", show_alert: true });
+    }
+
+    const product = await getProductById(Number(trx.product_id));
+    if (!product) {
+      return ctx.answerCallbackQuery({ text: "Produk terkait tidak ditemukan.", show_alert: true });
+    }
+
+    if (product.delivery_type !== "AUTO_TXT") {
+      return ctx.answerCallbackQuery({
+        text: "Produk ini bertipe MANUAL (tidak punya stok .txt). Gunakan Kirim Manual.",
+        show_alert: true,
+      });
+    }
+
+    const currentStock = await syncProductStock(product.id);
+    if (currentStock <= 0) {
+      try {
+        await ctx.answerCallbackQuery({ text: "Stok produk ini sedang habis!", show_alert: true });
+      } catch {}
+      const kb = new InlineKeyboard()
+        .text("📤 Kirim Pengganti Manual (.txt / Cookie)", `adm_claim_send_${trxId}_${targetUserId}`).primary();
+      await ctx.reply(
+        `⚠️ Stok otomatis untuk <b>${escapeHtml(product.name)}</b> sedang <b>0 (HABIS)</b>.\nAnda tetap bisa mengirim pengganti secara manual:`,
+        { parse_mode: "HTML", reply_markup: kb }
+      );
+      return;
+    }
+
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+
+    const boughtQty = Math.max(1, Number(trx.quantity || 1));
+    await setUserState(ctx.from.id, "ADM_CLAIM_STOCK_QTY", {
+      trx_id: trxId,
+      target_user_id: targetUserId,
+      product_id: product.id,
+      product_name: product.name,
+    });
+
+    const quickChoices = Array.from(new Set([1, 2, 3, 5, boughtQty]))
+      .filter((n) => n >= 1 && n <= currentStock)
+      .sort((a, b) => a - b)
+      .slice(0, 6);
+
+    const kb = new InlineKeyboard();
+    for (let i = 0; i < quickChoices.length; i++) {
+      const q = quickChoices[i];
+      const label = q === boughtQty && boughtQty > 1 ? `Ambil ${q} (Semua)` : `Ambil ${q}`;
+      kb.text(label, `adm_claim_stock_exec_${trxId}_${targetUserId}_${q}`).success();
+      if (i % 2 === 1) kb.row();
+    }
+    if (quickChoices.length % 2 === 1) kb.row();
+    kb.text("📤 Kirim Manual Saja", `adm_claim_send_${trxId}_${targetUserId}`).primary()
+      .row()
+      .text("❌ Batal", "adm_cancel_state").danger();
+
+    await ctx.reply(
+      `📦 <b>AMBIL PENGGANTI DARI STOK — #TRX-${trxId}</b>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `👤 <b>ID Pembeli:</b> <code>${targetUserId}</code>\n` +
+        `📦 <b>Produk Terkait:</b> ${escapeHtml(product.name)} (#${product.id})\n` +
+        `🛒 <b>Jumlah Dibeli Awal:</b> ${boughtQty} item\n` +
+        `📊 <b>Stok Tersedia:</b> <b>${currentStock} item</b>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "Pilih jumlah yang ingin diambil dari stok (atau <b>ketik angka bebas</b>, contoh: <code>4</code>):\n" +
+        "<i>Stok otomatis berkurang & file .txt langsung dikirim ke pembeli!</i>",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery(/^adm_claim_stock_exec_(\d+)_(\d+)_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) {
+      return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    }
+    const trxId = Number(ctx.match[1]);
+    const targetUserId = Number(ctx.match[2]);
+    const qty = Number(ctx.match[3]);
+
+    const { data: trx } = await supabase
+      .from("transactions")
+      .select("product_id, products(name)")
+      .eq("id", trxId)
+      .maybeSingle();
+
+    if (!trx || !trx.product_id) {
+      return ctx.answerCallbackQuery({ text: "Data transaksi tidak ditemukan.", show_alert: true });
+    }
+
+    try {
+      await ctx.answerCallbackQuery({ text: `⚡ Mengambil ${qty} stok & mengirim...` });
+    } catch {}
+
+    await clearUserState(ctx.from.id);
+    const productName = (trx as any).products?.name || "Produk";
+
+    try {
+      await ctx.deleteMessage();
+    } catch {}
+
+    await fulfillWarrantyFromStock(bot, ctx, {
+      trxId,
+      targetUserId,
+      productId: Number(trx.product_id),
+      productName,
+      qty,
+    });
   });
 
   bot.callbackQuery(/^adm_claim_send_(\d+)_(\d+)$/, async (ctx) => {
