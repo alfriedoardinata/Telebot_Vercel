@@ -3,12 +3,15 @@ import { BOT_TOKEN, escapeHtml, formatRupiah, isAdmin } from "./config.js";
 import { formatCookieStockLines, summarizeUserIds } from "./cookieFormat.js";
 import {
   adminAddUserBalance,
+  adminDeductUserBalance,
   clearUserState,
   DeliveryType,
   getActiveProducts,
+  getMaintenanceMode,
   getProductById,
   getRestockNotifyEnabled,
   Product,
+  setMaintenanceMode,
   setRestockNotifyEnabled,
   setUserState,
   supabase,
@@ -154,7 +157,7 @@ async function dispatchRestockBroadcast(
   );
 }
 
-function buildAdminPanelKeyboard(restockNotifyOn: boolean): InlineKeyboard {
+function buildAdminPanelKeyboard(restockNotifyOn: boolean, maintenanceOn: boolean): InlineKeyboard {
   const kb = new InlineKeyboard()
     .text("➕ Tambah Produk", "adm_add_prod").success()
     .text("✏️ Edit Produk", "adm_edit_prod_list").primary()
@@ -163,7 +166,10 @@ function buildAdminPanelKeyboard(restockNotifyOn: boolean): InlineKeyboard {
     .text("📉 Kurangi / Hapus Stok", "adm_del_stock_list").danger()
     .row()
     .text("🗑️ Hapus Produk", "adm_del_prod_list").danger()
-    .text("💳 Tambah Saldo User", "adm_add_saldo").success()
+    .text("👤 Kelola User & Saldo", "adm_user_menu").success()
+    .row()
+    .text("📊 Laporan Omzet", "adm_report").primary()
+    .text("🎟️ Kelola Voucher", "adm_vouchers").primary()
     .row()
     .text("📢 Broadcast", "adm_broadcast").primary();
 
@@ -172,6 +178,14 @@ function buildAdminPanelKeyboard(restockNotifyOn: boolean): InlineKeyboard {
   } else {
     kb.text("🔕 Notif Stok: OFF", "adm_toggle_restock_notif");
   }
+
+  kb.row();
+  if (maintenanceOn) {
+    kb.text("🚧 Maintenance: ON", "adm_toggle_maintenance").danger();
+  } else {
+    kb.text("🔧 Maintenance: OFF", "adm_toggle_maintenance");
+  }
+  kb.text("🧹 Bersihkan Stok Terjual", "adm_cleanup_stocks");
 
   kb.row()
     .text("📋 Daftar Produk", "adm_list_prod")
@@ -193,6 +207,16 @@ function getTodayStartWibIso(): string {
   return `${wibDate}T00:00:00+07:00`;
 }
 
+function getMonthStartWibIso(): string {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+  }).format(now);
+  return `${parts}-01T00:00:00+07:00`;
+}
+
 export async function showAdminPanel(ctx: Context, edit = false): Promise<void> {
   if (!isAdmin(ctx.from?.id)) {
     await ctx.reply("⛔ Akses ditolak. Menu ini khusus Admin.");
@@ -201,7 +225,7 @@ export async function showAdminPanel(ctx: Context, edit = false): Promise<void> 
 
   const todayIso = getTodayStartWibIso();
 
-  const [usersRes, todayTrxRes, products, restockNotifyOn] = await Promise.all([
+  const [usersRes, todayTrxRes, products, restockNotifyOn, maintenanceOn] = await Promise.all([
     supabase.from("users").select("balance"),
     supabase
       .from("transactions")
@@ -210,6 +234,7 @@ export async function showAdminPanel(ctx: Context, edit = false): Promise<void> 
       .gte("created_at", todayIso),
     getActiveProducts(),
     getRestockNotifyEnabled(),
+    getMaintenanceMode(),
   ]);
 
   const userRows = usersRes.data || [];
@@ -236,12 +261,13 @@ export async function showAdminPanel(ctx: Context, edit = false): Promise<void> 
     `📈 <b>Transaksi Hari Ini:</b> ${todayCount} sukses (${formatRupiah(todayOmzet)})\n` +
     `📦 <b>Produk Aktif:</b> ${products.length} produk\n` +
     `🔔 <b>Notif Stok Masuk:</b> ${restockNotifyOn ? "<b>ON ✅</b>" : "<b>OFF 🔕</b>"}\n` +
+    `🔧 <b>Mode Maintenance:</b> ${maintenanceOn ? "<b>ON 🚧 (Toko Ditutup Sementara)</b>" : "<b>OFF ✅</b>"}\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `⚠️ <b>Perlu Restock (≤ 3):</b>\n${lowStockText}\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
-    "<i>Command cepat:</i> <code>/tambahproduk</code>, <code>/tambahstok</code>, <code>/kurangstok</code>, <code>/hapusstok</code>, <code>/setstok</code>, <code>/hapusproduk</code>, <code>/addsaldo</code>";
+    "<i>Command cepat:</i> <code>/tambahproduk</code>, <code>/tambahstok</code>, <code>/kurangstok</code>, <code>/hapusstok</code>, <code>/addsaldo</code>, <code>/kurangsaldo</code>, <code>/cekuser</code>";
 
-  const panelKb = buildAdminPanelKeyboard(restockNotifyOn);
+  const panelKb = buildAdminPanelKeyboard(restockNotifyOn, maintenanceOn);
 
   if (edit) {
     try {
@@ -533,6 +559,237 @@ async function executeAddUserBalance(
   return true;
 }
 
+async function executeDeductUserBalance(
+  bot: Bot,
+  ctx: Context,
+  targetUserId: number,
+  amount: number,
+  note: string
+): Promise<boolean> {
+  if (!Number.isSafeInteger(targetUserId) || targetUserId <= 0) {
+    await ctx.reply("⚠️ ID Telegram tidak valid.");
+    return false;
+  }
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    await ctx.reply("⚠️ Nominal pengurangan saldo harus angka lebih dari 0.");
+    return false;
+  }
+
+  const invoice = `ADMIN-SUB-${targetUserId}-${Date.now()}`;
+  const finalNote = note.trim() || "Penyesuaian saldo oleh Admin";
+
+  let res: { success: boolean; newBalance: number };
+  try {
+    res = await adminDeductUserBalance(targetUserId, amount, finalNote, invoice);
+  } catch (err: any) {
+    await ctx.reply(
+      `❌ <b>Gagal mengurangi saldo!</b>\nPenyebab: <code>${escapeHtml(err?.message || String(err))}</code>`,
+      { parse_mode: "HTML" }
+    );
+    return false;
+  }
+
+  if (!res.success) {
+    await ctx.reply(
+      `⚠️ <b>Saldo user tidak mencukupi untuk dikurangi ${formatRupiah(amount)}!</b>\n` +
+        `💰 Saldo user saat ini: <code>${formatRupiah(res.newBalance)}</code>`,
+      { parse_mode: "HTML" }
+    );
+    return false;
+  }
+
+  let notifiedUser = true;
+  try {
+    await bot.api.sendMessage(
+      targetUserId,
+      "ℹ️ <b>PENYESUAIAN SALDO OLEH ADMIN</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `➖ <b>Dikurangi:</b> ${formatRupiah(amount)}\n` +
+        `📝 <b>Catatan:</b> ${escapeHtml(finalNote)}\n` +
+        `💰 <b>Saldo Anda Sekarang:</b> <code>${formatRupiah(res.newBalance)}</code>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━",
+      { parse_mode: "HTML" }
+    );
+  } catch {
+    notifiedUser = false;
+  }
+
+  const kb = new InlineKeyboard()
+    .text("👤 Kelola User & Saldo", "adm_user_menu").primary()
+    .row()
+    .text("⚙️ Kembali ke Panel Admin", "adm_panel");
+
+  await ctx.reply(
+    "✅ <b>SALDO USER BERHASIL DIKURANGI!</b>\n" +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `🆔 <b>ID User:</b> <code>${targetUserId}</code>\n` +
+      `➖ <b>Nominal Dikurangi:</b> ${formatRupiah(amount)}\n` +
+      `💰 <b>Saldo Baru User:</b> <code>${formatRupiah(res.newBalance)}</code>\n` +
+      `📝 <b>Catatan:</b> ${escapeHtml(finalNote)}\n` +
+      `📨 <b>Notif ke User:</b> ${notifiedUser ? "Terkirim ✅" : "Gagal (user belum chat bot) ⚠️"}`,
+    { parse_mode: "HTML", reply_markup: kb }
+  );
+  return true;
+}
+
+async function showUserDetailForAdmin(ctx: Context, queryRaw: string): Promise<void> {
+  const cleaned = queryRaw.trim();
+  const isNumeric = /^\d+$/.test(cleaned);
+
+  let userQuery = supabase.from("users").select("user_id, username, first_name, balance, created_at");
+  if (isNumeric) {
+    userQuery = userQuery.eq("user_id", Number(cleaned));
+  } else {
+    const uname = cleaned.replace(/^@/, "");
+    userQuery = userQuery.ilike("username", uname);
+  }
+
+  const { data: user } = await userQuery.maybeSingle();
+  if (!user) {
+    const kb = new InlineKeyboard()
+      .text("🔍 Cari User Lain", "adm_cek_user").primary()
+      .text("⚙️ Panel Admin", "adm_panel");
+    await ctx.reply(`⚠️ Pengguna <code>${escapeHtml(cleaned)}</code> tidak ditemukan di database.`, {
+      parse_mode: "HTML",
+      reply_markup: kb,
+    });
+    return;
+  }
+
+  const uid = Number(user.user_id);
+  const [trxCountRes, recentTrxRes] = await Promise.all([
+    supabase
+      .from("transactions")
+      .select("amount")
+      .eq("user_id", uid)
+      .eq("status", "SELESAI"),
+    supabase
+      .from("transactions")
+      .select("id, quantity, amount, status, payment_method, products(name)")
+      .eq("user_id", uid)
+      .order("id", { ascending: false })
+      .limit(3),
+  ]);
+
+  const paidRows = trxCountRes.data || [];
+  const totalSpend = paidRows.reduce((s: number, r: any) => s + Number(r.amount || 0), 0);
+  const recent = (recentTrxRes.data || []) as any[];
+
+  let recentText = "<i>Belum ada transaksi.</i>";
+  if (recent.length > 0) {
+    recentText = recent
+      .map(
+        (t) =>
+          `• <b>#TRX-${t.id}</b> ${escapeHtml(t.products?.name || "Produk")} × ${t.quantity || 1} — ${formatRupiah(Number(t.amount))} (<i>${escapeHtml(t.status)}</i>)`
+      )
+      .join("\n");
+  }
+
+  const kb = new InlineKeyboard()
+    .text("➕ Tambah Saldo User Ini", `adm_user_addbal_${uid}`).success()
+    .text("➖ Kurangi Saldo User Ini", `adm_user_subbal_${uid}`).danger()
+    .row()
+    .text("🔍 Cek User Lain", "adm_cek_user").primary()
+    .text("⚙️ Panel Admin", "adm_panel");
+
+  await ctx.reply(
+    "👤 <b>DATA PENGGUNA</b>\n" +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `🆔 <b>ID Telegram:</b> <code>${uid}</code>\n` +
+      `📛 <b>Nama:</b> ${escapeHtml(user.first_name || "User")}\n` +
+      `🔗 <b>Username:</b> ${user.username ? `@${escapeHtml(user.username)}` : "-"}\n` +
+      `💰 <b>Saldo Saat Ini:</b> <code>${formatRupiah(Number(user.balance || 0))}</code>\n` +
+      `🛍️ <b>Order Sukses:</b> ${paidRows.length}× (Total belanja ${formatRupiah(totalSpend)})\n` +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `📜 <b>3 Transaksi Terakhir:</b>\n${recentText}`,
+    { parse_mode: "HTML", reply_markup: kb }
+  );
+}
+
+async function showSalesReport(ctx: Context, edit = true): Promise<void> {
+  const todayIso = getTodayStartWibIso();
+  const sevenDaysIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const monthStartIso = getMonthStartWibIso();
+
+  const [todayRes, weekRes, monthRes, latestRes] = await Promise.all([
+    supabase.from("transactions").select("amount").eq("status", "SELESAI").gte("created_at", todayIso),
+    supabase.from("transactions").select("amount").eq("status", "SELESAI").gte("created_at", sevenDaysIso),
+    supabase
+      .from("transactions")
+      .select("amount, quantity, product_id, products(name)")
+      .eq("status", "SELESAI")
+      .gte("created_at", monthStartIso),
+    supabase
+      .from("transactions")
+      .select("id, user_name, quantity, amount, payment_method, products(name)")
+      .eq("status", "SELESAI")
+      .order("id", { ascending: false })
+      .limit(5),
+  ]);
+
+  const sum = (rows: any[] | null) => (rows || []).reduce((acc, r) => acc + Number(r.amount || 0), 0);
+  const todayRows = todayRes.data || [];
+  const weekRows = weekRes.data || [];
+  const monthRows = (monthRes.data || []) as any[];
+  const latestRows = (latestRes.data || []) as any[];
+
+  // Hitung produk terlaris bulan ini
+  const productMap = new Map<string, { qty: number; omzet: number }>();
+  for (const r of monthRows) {
+    const pName = String(r.products?.name || `Produk #${r.product_id}`);
+    const prev = productMap.get(pName) || { qty: 0, omzet: 0 };
+    prev.qty += Number(r.quantity || 1);
+    prev.omzet += Number(r.amount || 0);
+    productMap.set(pName, prev);
+  }
+  const topProducts = Array.from(productMap.entries())
+    .sort((a, b) => b[1].omzet - a[1].omzet)
+    .slice(0, 5);
+
+  const topText =
+    topProducts.length > 0
+      ? topProducts
+          .map(
+            ([name, stat], idx) =>
+              `${idx + 1}. <b>${escapeHtml(name)}</b> — ${stat.qty} item (${formatRupiah(stat.omzet)})`
+          )
+          .join("\n")
+      : "<i>Belum ada penjualan bulan ini.</i>";
+
+  const latestText =
+    latestRows.length > 0
+      ? latestRows
+          .map((t) => {
+            const m = t.payment_method === "SALDO" ? "Saldo" : "QRIS";
+            return `• <b>#TRX-${t.id}</b> ${escapeHtml(t.products?.name || "Produk")} × ${t.quantity || 1} — ${formatRupiah(Number(t.amount))} (${m})`;
+          })
+          .join("\n")
+      : "<i>Belum ada transaksi sukses.</i>";
+
+  const text =
+    "📊 <b>LAPORAN OMZET & STATISTIK TOKO</b>\n" +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    `📅 <b>Hari Ini:</b> ${todayRows.length} order • <b>${formatRupiah(sum(todayRows))}</b>\n` +
+    `📆 <b>7 Hari Terakhir:</b> ${weekRows.length} order • <b>${formatRupiah(sum(weekRows))}</b>\n` +
+    `🗓️ <b>Bulan Ini:</b> ${monthRows.length} order • <b>${formatRupiah(sum(monthRows))}</b>\n` +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    `🏆 <b>Produk Terlaris Bulan Ini:</b>\n${topText}\n` +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    `🧾 <b>5 Transaksi Sukses Terakhir:</b>\n${latestText}`;
+
+  const kb = new InlineKeyboard()
+    .text("🔄 Segarkan Laporan", "adm_report").primary()
+    .text("⚙️ Panel Admin", "adm_panel");
+
+  if (edit) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
+      return;
+    } catch {}
+  }
+  await ctx.reply(text, { parse_mode: "HTML", reply_markup: kb });
+}
+
 async function showEditProductDetail(ctx: Context, productId: number, edit = true): Promise<void> {
   const product = await getProductById(productId);
   if (!product || !product.is_active) {
@@ -541,11 +798,17 @@ async function showEditProductDetail(ctx: Context, productId: number, edit = tru
   }
 
   const tipeLabel = product.delivery_type === "MANUAL" ? "🤝 Manual Admin" : "📄 Otomatis File .txt";
+  const grosirLabel =
+    product.wholesale_min_qty && product.wholesale_price
+      ? `Min ${product.wholesale_min_qty} item → <b>${formatRupiah(product.wholesale_price)}/item</b>`
+      : "<i>Belum diatur</i>";
+
   const text =
     `✏️ <b>EDIT PRODUK #${product.id}</b>\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `🏷️ <b>Nama:</b> ${escapeHtml(product.name)}\n` +
-    `💵 <b>Harga:</b> ${formatRupiah(product.price)}\n` +
+    `💵 <b>Harga Normal:</b> ${formatRupiah(product.price)}\n` +
+    `🔥 <b>Harga Grosir:</b> ${grosirLabel}\n` +
     `📊 <b>Stok:</b> ${product.stock} item\n` +
     `🚚 <b>Tipe:</b> ${tipeLabel}\n` +
     `📝 <b>Deskripsi:</b>\n${escapeHtml(product.description || "(Belum ada deskripsi khusus)")}\n` +
@@ -557,8 +820,9 @@ async function showEditProductDetail(ctx: Context, productId: number, edit = tru
     .text("💵 Edit Harga", `adm_edit_price_${product.id}`).primary()
     .row()
     .text("🏷️ Edit Nama", `adm_edit_name_${product.id}`).primary()
-    .text("🚚 Ganti Tipe", `adm_toggle_type_${product.id}`)
+    .text("🔥 Harga Grosir", `adm_edit_wholesale_${product.id}`).primary()
     .row()
+    .text("🚚 Ganti Tipe", `adm_toggle_type_${product.id}`)
     .text("📦 Tambah Stok Ini", `adm_stock_prod_${product.id}`).success()
     .row()
     .text("🔙 Daftar Produk", "adm_edit_prod_list")
@@ -852,6 +1116,68 @@ export async function handleAdminStateInput(
       return true;
     }
 
+    case "ADM_EDIT_WHOLESALE": {
+      const productId = Number(userState.payload?.product_id);
+      const product = await getProductById(productId);
+      if (!product || !product.is_active) {
+        await clearUserState(ctx.from.id);
+        await ctx.reply("⚠️ Produk tidak ditemukan.");
+        return true;
+      }
+      if (text === "-") {
+        const { error } = await supabase
+          .from("products")
+          .update({ wholesale_min_qty: null, wholesale_price: null })
+          .eq("id", productId);
+        if (error) {
+          await ctx.reply(`❌ Gagal: <code>${escapeHtml(error.message)}</code>`, { parse_mode: "HTML" });
+          return true;
+        }
+        await clearUserState(ctx.from.id);
+        await ctx.reply("✅ <b>Harga grosir dinonaktifkan untuk produk ini.</b>", { parse_mode: "HTML" });
+        await showEditProductDetail(ctx, productId, false);
+        return true;
+      }
+
+      const parts = text.split(/\s+/);
+      const minQty = Number((parts[0] || "").replace(/[^\d]/g, ""));
+      const wPrice = Number((parts[1] || "").replace(/[^\d]/g, ""));
+      if (!Number.isSafeInteger(minQty) || minQty < 2 || !Number.isSafeInteger(wPrice) || wPrice <= 0) {
+        await ctx.reply(
+          "⚠️ Format tidak valid.\nKetik: <code>&lt;Minimal_Qty&gt; &lt;Harga_Satuan_Grosir&gt;</code>\nContoh: <code>10 1800</code> (minimal 10 item jadi Rp 1.800/item)\nAtau ketik <code>-</code> untuk menonaktifkan.",
+          { parse_mode: "HTML", reply_markup: cancelKb }
+        );
+        return true;
+      }
+      if (wPrice >= product.price) {
+        await ctx.reply(
+          `⚠️ Harga grosir (${formatRupiah(wPrice)}) harus lebih murah dari harga normal (${formatRupiah(product.price)}).`,
+          { reply_markup: cancelKb }
+        );
+        return true;
+      }
+
+      const { error } = await supabase
+        .from("products")
+        .update({ wholesale_min_qty: minQty, wholesale_price: wPrice })
+        .eq("id", productId);
+      if (error) {
+        await ctx.reply(
+          `❌ Gagal menyimpan harga grosir: <code>${escapeHtml(error.message)}</code>\n<i>Pastikan sudah menjalankan supabase_upgrade_v2.sql di Supabase.</i>`,
+          { parse_mode: "HTML", reply_markup: cancelKb }
+        );
+        return true;
+      }
+
+      await clearUserState(ctx.from.id);
+      await ctx.reply(
+        `✅ <b>Harga grosir diaktifkan!</b>\nBeli ≥ <b>${minQty} item</b> otomatis jadi <b>${formatRupiah(wPrice)}/item</b>.`,
+        { parse_mode: "HTML" }
+      );
+      await showEditProductDetail(ctx, productId, false);
+      return true;
+    }
+
     case "ADM_ADD_SALDO": {
       const tokens = text.split(/\s+/);
       if (tokens.length < 2) {
@@ -876,6 +1202,79 @@ export async function handleAdminStateInput(
       if (ok) {
         await clearUserState(ctx.from.id);
       }
+      return true;
+    }
+
+    case "ADM_SUB_SALDO": {
+      const tokens = text.split(/\s+/);
+      if (tokens.length < 2) {
+        await ctx.reply(
+          "⚠️ Format kurang lengkap.\nGunakan: <code>&lt;ID_Telegram&gt; &lt;Nominal&gt; [Catatan opsional]</code>\n\nContoh:\n<code>987654321 10000 Koreksi input salah</code>",
+          { parse_mode: "HTML", reply_markup: cancelKb }
+        );
+        return true;
+      }
+      const targetUserId = Number(tokens[0].replace(/[^\d]/g, ""));
+      const amount = Number(tokens[1].replace(/[^\d]/g, ""));
+      const note = tokens.slice(2).join(" ");
+
+      if (!Number.isSafeInteger(targetUserId) || targetUserId <= 0 || !Number.isSafeInteger(amount) || amount <= 0) {
+        await ctx.reply("⚠️ ID Telegram dan nominal harus berupa angka valid > 0.", {
+          reply_markup: cancelKb,
+        });
+        return true;
+      }
+
+      const ok = await executeDeductUserBalance(bot, ctx, targetUserId, amount, note);
+      if (ok) {
+        await clearUserState(ctx.from.id);
+      }
+      return true;
+    }
+
+    case "ADM_CEK_USER": {
+      if (!text) {
+        await ctx.reply("⚠️ Ketik ID Telegram atau @username pengguna yang ingin dicek.", {
+          reply_markup: cancelKb,
+        });
+        return true;
+      }
+      await clearUserState(ctx.from.id);
+      await showUserDetailForAdmin(ctx, text);
+      return true;
+    }
+
+    case "ADM_USER_ADDBAL_ONE": {
+      const targetUserId = Number(userState.payload?.target_user_id);
+      const tokens = text.split(/\s+/);
+      const amount = Number((tokens[0] || "").replace(/[^\d]/g, ""));
+      const note = tokens.slice(1).join(" ");
+      if (!Number.isSafeInteger(amount) || amount <= 0) {
+        await ctx.reply("⚠️ Ketik nominal angka > 0 (contoh: <code>15000 Bonus</code>).", {
+          parse_mode: "HTML",
+          reply_markup: cancelKb,
+        });
+        return true;
+      }
+      const ok = await executeAddUserBalance(bot, ctx, targetUserId, amount, note);
+      if (ok) await clearUserState(ctx.from.id);
+      return true;
+    }
+
+    case "ADM_USER_SUBBAL_ONE": {
+      const targetUserId = Number(userState.payload?.target_user_id);
+      const tokens = text.split(/\s+/);
+      const amount = Number((tokens[0] || "").replace(/[^\d]/g, ""));
+      const note = tokens.slice(1).join(" ");
+      if (!Number.isSafeInteger(amount) || amount <= 0) {
+        await ctx.reply("⚠️ Ketik nominal angka > 0 (contoh: <code>10000 Koreksi</code>).", {
+          parse_mode: "HTML",
+          reply_markup: cancelKb,
+        });
+        return true;
+      }
+      const ok = await executeDeductUserBalance(bot, ctx, targetUserId, amount, note);
+      if (ok) await clearUserState(ctx.from.id);
       return true;
     }
 
@@ -1180,6 +1579,35 @@ export function registerAdminHandlers(bot: Bot): void {
     const amount = Number(args[1].replace(/[^\d]/g, ""));
     const note = args.slice(2).join(" ");
     await executeAddUserBalance(bot, ctx, targetUserId, amount, note);
+  });
+
+  bot.command("kurangsaldo", async (ctx) => {
+    if (!isAdmin(ctx.from?.id)) return ctx.reply("⛔ Akses ditolak.");
+    const args = (ctx.match || "").trim().split(/\s+/);
+    if (args.length < 2) {
+      return ctx.reply(
+        "➖ <b>FORMAT KURANGI SALDO USER</b>\n\n" +
+          "<code>/kurangsaldo &lt;ID_Telegram&gt; &lt;Nominal&gt; [Catatan]</code>\n\n" +
+          "Contoh:\n<code>/kurangsaldo 987654321 10000 Koreksi salah input</code>",
+        { parse_mode: "HTML" }
+      );
+    }
+    const targetUserId = Number(args[0].replace(/[^\d]/g, ""));
+    const amount = Number(args[1].replace(/[^\d]/g, ""));
+    const note = args.slice(2).join(" ");
+    await executeDeductUserBalance(bot, ctx, targetUserId, amount, note);
+  });
+
+  bot.command("cekuser", async (ctx) => {
+    if (!isAdmin(ctx.from?.id)) return ctx.reply("⛔ Akses ditolak.");
+    const arg = (ctx.match || "").trim();
+    if (!arg) {
+      return ctx.reply(
+        "🔍 <b>FORMAT CEK DATA USER</b>\n\n<code>/cekuser &lt;ID_Telegram atau @username&gt;</code>",
+        { parse_mode: "HTML" }
+      );
+    }
+    await showUserDetailForAdmin(ctx, arg);
   });
 
   // Upload dokumen .txt langsung dengan caption /tambahstok <id>
@@ -1561,6 +1989,27 @@ export function registerAdminHandlers(bot: Bot): void {
     );
   });
 
+  bot.callbackQuery(/^adm_edit_wholesale_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    const productId = Number(ctx.match[1]);
+    const product = await getProductById(productId);
+    if (!product) return ctx.answerCallbackQuery({ text: "Produk tidak ditemukan.", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    await setUserState(ctx.from.id, "ADM_EDIT_WHOLESALE", { product_id: productId });
+    const kb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
+    await ctx.editMessageText(
+      `🔥 <b>ATUR HARGA GROSIR: ${escapeHtml(product.name)}</b>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `💵 <b>Harga Normal:</b> ${formatRupiah(product.price)}/item\n\n` +
+        "Ketik format: <code>&lt;Minimal_Qty&gt; &lt;Harga_Satuan_Grosir&gt;</code>\n" +
+        "<b>Contoh:</b> <code>10 1800</code> <i>(beli ≥ 10 item otomatis Rp 1.800/item)</i>\n\n" +
+        "<i>Ketik <code>-</code> jika ingin menonaktifkan harga grosir.</i>",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
   bot.callbackQuery(/^adm_toggle_type_(\d+)$/, async (ctx) => {
     if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
     const productId = Number(ctx.match[1]);
@@ -1639,6 +2088,177 @@ export function registerAdminHandlers(bot: Bot): void {
     await ctx.editMessageText(
       `✅ <b>Produk "${escapeHtml(product.name)}" (#${product.id}) berhasil dihapus!</b>\n\n` +
         "Produk sudah dihilangkan dari katalog & sisa stok belum terpakai telah dibersihkan.",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  // --- Kelola User & Saldo, Laporan Omzet, Maintenance, & Cleanup ---
+  bot.callbackQuery("adm_user_menu", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    await clearUserState(ctx.from.id);
+    const kb = new InlineKeyboard()
+      .text("🔍 Cek Data User (ID / @user)", "adm_cek_user").primary()
+      .row()
+      .text("➕ Tambah Saldo User", "adm_add_saldo").success()
+      .text("➖ Kurangi Saldo User", "adm_sub_saldo").danger()
+      .row()
+      .text("⚙️ Kembali ke Panel Admin", "adm_panel");
+
+    await ctx.editMessageText(
+      "👤 <b>KELOLA USER & SALDO</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "Pilih tindakan di bawah:\n" +
+        "• <b>🔍 Cek Data User</b> — lihat saldo & riwayat transaksi 1 pembeli\n" +
+        "• <b>➕ Tambah Saldo</b> — tambah saldo ke ID Telegram user\n" +
+        "• <b>➖ Kurangi Saldo</b> — kurangi saldo jika ada koreksi / salah input",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery("adm_cek_user", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    await setUserState(ctx.from.id, "ADM_CEK_USER");
+    const kb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
+    await ctx.editMessageText(
+      "🔍 <b>CEK DATA PENGGUNA</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "Ketik <b>ID Telegram</b> (contoh: <code>6639037080</code>) atau <b>@username</b> pengguna:",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery("adm_sub_saldo", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    await setUserState(ctx.from.id, "ADM_SUB_SALDO");
+    const kb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
+    await ctx.editMessageText(
+      "➖ <b>KURANGI SALDO USER</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "Kirim dengan format:\n" +
+        "<code>&lt;ID_Telegram&gt; &lt;Nominal&gt; [Catatan opsional]</code>\n\n" +
+        "<b>Contoh:</b>\n" +
+        "<code>987654321 10000 Koreksi salah input</code>",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery(/^adm_user_addbal_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    const uid = Number(ctx.match[1]);
+    await setUserState(ctx.from.id, "ADM_USER_ADDBAL_ONE", { target_user_id: uid });
+    const kb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
+    await ctx.reply(
+      `➕ <b>TAMBAH SALDO USER <code>${uid}</code></b>\n` +
+        "Ketik nominal & catatan opsional (contoh: <code>15000 Refund</code>):",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery(/^adm_user_subbal_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    const uid = Number(ctx.match[1]);
+    await setUserState(ctx.from.id, "ADM_USER_SUBBAL_ONE", { target_user_id: uid });
+    const kb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
+    await ctx.reply(
+      `➖ <b>KURANGI SALDO USER <code>${uid}</code></b>\n` +
+        "Ketik nominal & catatan opsional (contoh: <code>10000 Koreksi</code>):",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery("adm_report", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery({ text: "📊 Memuat laporan omzet..." });
+    } catch {}
+    await showSalesReport(ctx, true);
+  });
+
+  bot.callbackQuery("adm_toggle_maintenance", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    const current = await getMaintenanceMode();
+    const nextVal = !current;
+    await setMaintenanceMode(nextVal);
+    try {
+      await ctx.answerCallbackQuery({
+        text: nextVal
+          ? "🚧 Mode Maintenance AKTIF — Pembeli sementara tidak bisa transaksi."
+          : "✅ Mode Maintenance NONAKTIF — Toko buka normal!",
+        show_alert: true,
+      });
+    } catch {}
+    await showAdminPanel(ctx, true);
+  });
+
+  bot.callbackQuery("adm_cleanup_stocks", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+    const { count } = await supabase
+      .from("product_stocks")
+      .select("*", { count: "exact", head: true })
+      .eq("is_used", true);
+    const usedCount = count || 0;
+
+    const kb = new InlineKeyboard();
+    if (usedCount > 0) {
+      kb.text(`🧹 Ya, Hapus ${usedCount} Data Stok Terjual`, "adm_cleanup_stocks_exec").danger().row();
+    }
+    kb.text("⚙️ Kembali ke Panel Admin", "adm_panel");
+
+    await ctx.editMessageText(
+      "🧹 <b>BERSIHKAN RIWAYAT STOK TERJUAL</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `📊 <b>Jumlah Baris Stok Terpakai (is_used = true):</b> <b>${usedCount.toLocaleString("id-ID")} baris</b>\n\n` +
+        (usedCount > 0
+          ? "Menghapus data stok yang sudah terjual akan menghemat ruang database Supabase.\n✅ <i>Stok aktif yang belum terjual & riwayat transaksi pembeli tetap 100% aman.</i>"
+          : "✅ Database sudah bersih! Tidak ada baris stok terpakai yang perlu dihapus."),
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery("adm_cleanup_stocks_exec", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    try {
+      await ctx.answerCallbackQuery({ text: "🧹 Membersihkan database..." });
+    } catch {}
+
+    const { data: deleted, error } = await supabase
+      .from("product_stocks")
+      .delete()
+      .eq("is_used", true)
+      .select("id");
+
+    const kb = new InlineKeyboard().text("⚙️ Kembali ke Panel Admin", "adm_panel").primary();
+    if (error) {
+      await ctx.editMessageText(`❌ Gagal membersihkan stok terjual: <code>${escapeHtml(error.message)}</code>`, {
+        parse_mode: "HTML",
+        reply_markup: kb,
+      });
+      return;
+    }
+
+    await ctx.editMessageText(
+      "✅ <b>DATABASE BERHASIL DIBERSIHKAN!</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `🧹 <b>Baris Stok Terjual Dihapus:</b> <b>${(deleted?.length || 0).toLocaleString("id-ID")} baris</b>\n` +
+        "✅ Stok aktif & riwayat transaksi tetap aman.",
       { parse_mode: "HTML", reply_markup: kb }
     );
   });

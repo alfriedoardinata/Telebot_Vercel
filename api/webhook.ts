@@ -1,7 +1,10 @@
+import crypto from "node:crypto";
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
 import {
   ADMIN_ID,
+  ADMIN_URL,
+  ADMIN_USERNAME,
   BOT_TOKEN,
   escapeHtml,
   formatRupiah,
@@ -10,13 +13,16 @@ import {
   MAX_QRIS_AMOUNT,
   MIN_QRIS_AMOUNT,
   QRIS_EXPIRE_MINUTES,
+  WEBHOOK_SECRET,
 } from "./_lib/config.js";
 import {
+  calculateOrderPricing,
   claimTransactionPaid,
   clearUserState,
   deductUserBalance,
   ensureUser,
   getActiveProducts,
+  getMaintenanceMode,
   getProductById,
   getUserState,
   setUserState,
@@ -41,6 +47,7 @@ import {
   handleBuyerClaimInput,
   registerWarrantyHandlers,
 } from "./_lib/warranty.js";
+import { handleVoucherStateInput, registerVoucherHandlers } from "./_lib/voucher.js";
 
 const bot = new Bot(BOT_TOKEN);
 
@@ -54,6 +61,34 @@ bot.catch(async (err) => {
       });
     }
   } catch {}
+});
+
+// ==================== MIDDLEWARE: MODE MAINTENANCE (ADMIN BEBAS AKSES) ====================
+bot.use(async (ctx, next) => {
+  if (ctx.from && !isAdmin(ctx.from.id)) {
+    const maintenanceOn = await getMaintenanceMode();
+    if (maintenanceOn) {
+      if (ctx.callbackQuery) {
+        try {
+          await ctx.answerCallbackQuery({
+            text: "🔧 Toko sedang maintenance sebentar, coba lagi nanti ya!",
+            show_alert: true,
+          });
+        } catch {}
+        return;
+      }
+      const kb = new InlineKeyboard().url(`💬 Hubungi Admin (@${ADMIN_USERNAME})`, ADMIN_URL).primary();
+      await ctx.reply(
+        "🚧 <b>TOKO SEDANG MAINTENANCE SEBENTAR</b>\n" +
+          "━━━━━━━━━━━━━━━━━━━━━━\n" +
+          "Kami sedang melakukan pembaruan stok / perawatan sistem agar layanan makin cepat & lancar.\n\n" +
+          "Silakan kembali beberapa menit lagi. Terima kasih atas pengertiannya!",
+        { parse_mode: "HTML", reply_markup: kb }
+      );
+      return;
+    }
+  }
+  return next();
 });
 
 // ==================== HELPER VIEWS ====================
@@ -229,13 +264,24 @@ async function showRiwayatTopup(ctx: Context, edit = false): Promise<void> {
   } else {
     teks = "💰 <b>5 RIWAYAT TOPUP TERAKHIR</b>\n━━━━━━━━━━━━━━━━━━━━━━\n";
     for (const tp of listTopup) {
-      const icon = tp.status === "PAID" ? "✅" : tp.status === "PENDING" ? "⏳" : "❌";
+      const icon =
+        tp.status === "PAID"
+          ? "✅"
+          : tp.status === "DEDUCTED"
+            ? "➖"
+            : tp.status === "PENDING"
+              ? "⏳"
+              : "❌";
       const src =
         tp.source === "ADMIN_MANUAL"
           ? "Tambah Admin"
-          : tp.source === "AUTO_REFUND"
-            ? "Auto-Refund"
-            : "QRIS";
+          : tp.source === "ADMIN_DEDUCT"
+            ? "Koreksi Admin"
+            : tp.source === "VOUCHER"
+              ? "Voucher Promo"
+              : tp.source === "AUTO_REFUND"
+                ? "Auto-Refund"
+                : "QRIS";
       teks += `${icon} <code>${escapeHtml(tp.invoice)}</code>\n`;
       teks += `💵 ${formatRupiah(Number(tp.amount))} • ${src} • <i>${escapeHtml(tp.status)}</i>\n\n`;
     }
@@ -265,7 +311,8 @@ async function showCheckoutPaymentOptions(
   }
 
   const user = await ensureUser(ctx.from);
-  const subtotal = product.price * quantity;
+  const pricing = calculateOrderPricing(product, quantity);
+  const subtotal = pricing.subtotal;
   const saldoCukup = user.balance >= subtotal;
   const qrisValid = subtotal >= MIN_QRIS_AMOUNT && subtotal <= MAX_QRIS_AMOUNT;
 
@@ -289,7 +336,10 @@ async function showCheckoutPaymentOptions(
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `📦 <b>Produk:</b> ${escapeHtml(product.name)}\n` +
     `🔢 <b>Jumlah:</b> ${quantity} item\n` +
-    `💵 <b>Harga Satuan:</b> ${formatRupiah(product.price)}\n` +
+    `💵 <b>Harga Satuan:</b> ${formatRupiah(pricing.unitPrice)}` +
+    (pricing.isWholesale ? " 🔥 <i>(Harga Grosir!)</i>" : "") +
+    "\n" +
+    (pricing.savedAmount > 0 ? `🎉 <b>Anda Hemat:</b> ${formatRupiah(pricing.savedAmount)}\n` : "") +
     `🧾 <b>Total Harga:</b> <b>${formatRupiah(subtotal)}</b>\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `💳 <b>Saldo Anda:</b> <code>${formatRupiah(user.balance)}</code> ` +
@@ -433,10 +483,16 @@ bot.callbackQuery(/^detail_(\d+)$/, async (ctx) => {
       ? "Pengiriman manual via Admin setelah pembayaran terverifikasi."
       : "Pengiriman otomatis file .txt langsung di obrolan ini.";
 
+  const grosirInfo =
+    product.wholesale_min_qty && product.wholesale_price && product.wholesale_price < product.price
+      ? `🔥 <b>Harga Grosir:</b> ${formatRupiah(product.wholesale_price)}/item <i>(min beli ${product.wholesale_min_qty} item)</i>\n`
+      : "";
+
   const teksDetail =
     `📦 <b>DETAIL PRODUK: ${escapeHtml(product.name.toUpperCase())}</b>\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `💵 <b>Harga Satuan:</b> ${formatRupiah(product.price)}\n` +
+    grosirInfo +
     `📊 <b>Sisa Stok:</b> ${product.stock} item\n` +
     `🚚 <b>Pengiriman:</b> ${product.delivery_type === "MANUAL" ? "🤝 Manual Admin" : "⚡ Otomatis File .txt"}\n` +
     `📝 <b>Keterangan:</b>\n${escapeHtml(product.description || defaultDesc)}\n` +
@@ -497,7 +553,7 @@ bot.callbackQuery(/^pay_saldo_(\d+)_(\d+)$/, async (ctx) => {
     return;
   }
 
-  const subtotal = product.price * quantity;
+  const { subtotal } = calculateOrderPricing(product, quantity);
   await ensureUser(ctx.from);
 
   // Atomic balance deduction (mustahil saldo minus walau klik ganda!)
@@ -571,7 +627,7 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
     return;
   }
 
-  const subtotal = product.price * quantity;
+  const { subtotal } = calculateOrderPricing(product, quantity);
   if (subtotal < MIN_QRIS_AMOUNT || subtotal > MAX_QRIS_AMOUNT) {
     const kb = new InlineKeyboard().text("💰 Topup Saldo", "menu_topup").primary();
     await ctx.reply(
@@ -893,8 +949,9 @@ bot.callbackQuery("menu_admin", async (ctx) => {
   }
 });
 
-// ==================== 7. REGISTER MODUL TOPUP, GARANSI & ADMIN ====================
+// ==================== 7. REGISTER MODUL TOPUP, VOUCHER, GARANSI & ADMIN ====================
 registerTopupHandlers(bot);
+registerVoucherHandlers(bot);
 registerWarrantyHandlers(bot);
 registerAdminHandlers(bot);
 
@@ -937,6 +994,11 @@ bot.on("message:text", async (ctx) => {
     return;
   }
 
+  if (userState.state === "AWAITING_VOUCHER_CODE" || userState.state === "ADM_CREATE_VOUCHER") {
+    await handleVoucherStateInput(ctx, userState);
+    return;
+  }
+
   if (userState.state === "AWAITING_CLAIM_REASON") {
     await handleBuyerClaimInput(bot, ctx, userState);
     return;
@@ -976,8 +1038,22 @@ bot.on("message:text", async (ctx) => {
   }
 });
 
-// ==================== VERCEL HANDLER (SAFE INIT + MENU BIRU ≡) ====================
+// ==================== VERCEL HANDLER (WEBHOOK_SECRET + MENU BIRU ≡) ====================
 let isBotInitialized = false;
+
+function isValidTelegramSecret(req: VercelRequest): boolean {
+  if (!WEBHOOK_SECRET) {
+    console.warn("WEBHOOK_SECRET belum diatur di Vercel Environment Variables!");
+    return true;
+  }
+  const rawHeader = req.headers["x-telegram-bot-api-secret-token"];
+  const received = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+  if (!received) return false;
+
+  const a = Buffer.from(received, "utf8");
+  const b = Buffer.from(WEBHOOK_SECRET, "utf8");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 async function setupTelegramMenuButton() {
   try {
@@ -995,6 +1071,10 @@ async function setupTelegramMenuButton() {
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method === "POST") {
+    if (!isValidTelegramSecret(req)) {
+      console.warn("Rejected webhook POST: invalid secret token");
+      return res.status(401).json({ ok: false, error: "Unauthorized" });
+    }
     try {
       if (!isBotInitialized) {
         await bot.init();

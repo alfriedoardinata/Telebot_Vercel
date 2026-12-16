@@ -7,6 +7,7 @@ export const USER_MENU_COMMANDS = [
   { command: "topup", description: "Topup Saldo via QRIS" },
   { command: "profil", description: "Cek Profil & Saldo Anda" },
   { command: "riwayat", description: "Riwayat Pesanan & Topup" },
+  { command: "voucher", description: "Klaim Kode Voucher / Promo" },
   { command: "garansi", description: "Claim Garansi Produk" },
   { command: "panduan", description: "Panduan Transaksi & Topup" },
   { command: "bantuan", description: `Hubungi Admin (@${ADMIN_USERNAME})` },
@@ -25,10 +26,12 @@ export function buildMainMenuInline(admin: boolean): InlineKeyboard {
     .text("👤 Profil & Saldo", "menu_profil").primary()
     .text("📜 Riwayat", "menu_riwayat").primary()
     .row()
+    .text("🎟️ Klaim Voucher", "menu_voucher").primary()
     .text("🛡️ Claim Garansi", "menu_garansi").primary()
-    .text("💬 Hubungi Admin", "menu_admin")
     .row()
     .text("ℹ️ Panduan", "menu_panduan")
+    .text("💬 Hubungi Admin", "menu_admin")
+    .row()
     .text("🔄 Segarkan Bot", "menu_start");
 
   if (admin) {

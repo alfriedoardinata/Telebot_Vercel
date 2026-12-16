@@ -1,4 +1,5 @@
 export const BOT_TOKEN = process.env.BOT_TOKEN || "";
+export const WEBHOOK_SECRET = (process.env.WEBHOOK_SECRET || "").trim();
 export const SUPABASE_URL = process.env.SUPABASE_URL || "";
 export const SUPABASE_KEY = process.env.SUPABASE_KEY || "";
 
