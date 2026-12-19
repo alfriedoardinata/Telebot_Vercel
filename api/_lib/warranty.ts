@@ -2,7 +2,100 @@ import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
 import { ADMIN_ID, ADMIN_URL, ADMIN_USERNAME, escapeHtml, formatRupiah, isAdmin } from "./config.js";
 import { extractShopeeUserId, formatCookieStockLines, summarizeUserIds } from "./cookieFormat.js";
 import { downloadTelegramTextFile } from "./admin.js";
-import { clearUserState, getProductById, setUserState, supabase, syncProductStock, UserState } from "./supabase.js";
+import {
+  adminAddUserBalance,
+  clearUserState,
+  getProductById,
+  setUserState,
+  supabase,
+  syncProductStock,
+  UserState,
+} from "./supabase.js";
+
+function buildLiveChatAdminControls(trxId: number, buyerId: number): InlineKeyboard {
+  return new InlineKeyboard()
+    .text("📦 Ambil Stok", `adm_claim_stock_${trxId}_${buyerId}`).success()
+    .text("💳 Tambah/Refund Saldo", `adm_claim_refund_${trxId}_${buyerId}`).success()
+    .row()
+    .text("📤 Kirim Manual (.txt)", `adm_claim_send_${trxId}_${buyerId}`).primary()
+    .text("💬 Balas Chat", `adm_claim_chat_${trxId}_${buyerId}`).primary()
+    .row()
+    .text("🔚 Akhiri Live Chat", `adm_claim_endchat_${trxId}_${buyerId}`).danger();
+}
+
+async function executeClaimRefundBalance(
+  bot: Bot,
+  ctx: Context,
+  params: {
+    trxId: number;
+    targetUserId: number;
+    productName: string;
+    amount: number;
+    note?: string;
+  }
+): Promise<boolean> {
+  const { trxId, targetUserId, productName, amount, note } = params;
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    await ctx.reply("⚠️ Nominal saldo harus angka > 0.");
+    return false;
+  }
+
+  const invoice = `GARANSI-SALDO-TRX${trxId}-${Date.now()}`;
+  const finalNote = note?.trim() || `Refund / Kompensasi Garansi #TRX-${trxId} (${productName})`;
+
+  let newBalance: number;
+  try {
+    newBalance = await adminAddUserBalance(targetUserId, amount, "AUTO_REFUND", finalNote, invoice);
+  } catch (err: any) {
+    await ctx.reply(
+      `❌ <b>Gagal menambahkan saldo garansi!</b>\n<code>${escapeHtml(err?.message || String(err))}</code>`,
+      { parse_mode: "HTML" }
+    );
+    return false;
+  }
+
+  await clearUserState(targetUserId);
+
+  const buyerKb = new InlineKeyboard()
+    .text("🛍️ Beli Produk Lagi", "menu_katalog").primary()
+    .text("🏠 Menu Utama", "menu_start");
+
+  let notifiedBuyer = true;
+  try {
+    await bot.api.sendMessage(
+      targetUserId,
+      `🛡️ <b>CLAIM GARANSI #TRX-${trxId} — SALDO DITAMBAHKAN!</b>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `📦 <b>Produk:</b> ${escapeHtml(productName)}\n` +
+        `➕ <b>Saldo Masuk:</b> ${formatRupiah(amount)}\n` +
+        `📝 <b>Catatan:</b> ${escapeHtml(finalNote)}\n` +
+        `💰 <b>Saldo Anda Sekarang:</b> <code>${formatRupiah(newBalance)}</code>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "Saldo langsung siap dipakai untuk transaksi kembali. Terima kasih!",
+      { parse_mode: "HTML", reply_markup: buyerKb }
+    );
+  } catch {
+    notifiedBuyer = false;
+  }
+
+  const adminKb = new InlineKeyboard()
+    .text("💬 Lanjut Live Chat User Ini", `adm_claim_chat_${trxId}_${targetUserId}`).primary()
+    .row()
+    .text("⚙️ Panel Admin", "adm_panel");
+
+  await ctx.reply(
+    "✅ <b>SALDO GARANSI BERHASIL DITAMBAHKAN!</b>\n" +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `🆔 <b>Invoice:</b> #TRX-${trxId}\n` +
+      `👤 <b>ID Pembeli:</b> <code>${targetUserId}</code>\n` +
+      `➕ <b>Nominal Ditambah:</b> ${formatRupiah(amount)}\n` +
+      `💰 <b>Saldo Baru Pembeli:</b> <code>${formatRupiah(newBalance)}</code>\n` +
+      `📨 <b>Notif Pembeli:</b> ${notifiedBuyer ? "Terkirim ✅" : "Gagal ⚠️"}`,
+    { parse_mode: "HTML", reply_markup: adminKb }
+  );
+
+  return true;
+}
 
 async function fulfillWarrantyFromStock(
   bot: Bot,
@@ -104,6 +197,7 @@ async function fulfillWarrantyFromStock(
   }
 
   const remainingStock = await syncProductStock(productId);
+  await clearUserState(targetUserId);
 
   const adminDoneKb = new InlineKeyboard().text("⚙️ Panel Admin", "adm_panel").primary();
   await ctx.reply(
@@ -176,7 +270,50 @@ export async function handleBuyerClaimInput(
   ctx: Context,
   userState: UserState
 ): Promise<boolean> {
-  if (!ctx.from || userState.state !== "AWAITING_CLAIM_REASON") return false;
+  if (!ctx.from) return false;
+
+  // --- Mode Live Chat Pembeli -> Admin ---
+  if (userState.state === "USER_CLAIM_CHAT") {
+    const trxId = Number(userState.payload?.trx_id);
+    const productName = String(userState.payload?.product_name || "Produk");
+    const photoArr = ctx.message?.photo;
+    const photoFileId = photoArr && photoArr.length > 0 ? photoArr[photoArr.length - 1].file_id : null;
+    const msgText = (ctx.message?.text || ctx.message?.caption || "").trim();
+
+    if (!msgText && !photoFileId) return true;
+
+    const buyerName = ctx.from.first_name || "User";
+    const buyerUsername = ctx.from.username ? `@${ctx.from.username}` : "-";
+    const header =
+      `💬 <b>BALASAN PEMBELI — #TRX-${trxId}</b>\n` +
+      `👤 ${escapeHtml(buyerName)} (${escapeHtml(buyerUsername)} | <code>${ctx.from.id}</code>)\n` +
+      `📦 ${escapeHtml(productName)}\n` +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `${escapeHtml(msgText || "(Mengirim foto)")}`;
+
+    const adminKb = buildLiveChatAdminControls(trxId, ctx.from.id);
+
+    try {
+      if (photoFileId) {
+        await bot.api.sendPhoto(ADMIN_ID, photoFileId, {
+          caption: header,
+          parse_mode: "HTML",
+          reply_markup: adminKb,
+        });
+      } else {
+        await bot.api.sendMessage(ADMIN_ID, header, {
+          parse_mode: "HTML",
+          reply_markup: adminKb,
+        });
+      }
+      await ctx.reply("✅ <i>Pesan Anda diteruskan ke Admin.</i>", { parse_mode: "HTML" });
+    } catch (err) {
+      console.error("Relay buyer chat to admin error:", err);
+    }
+    return true;
+  }
+
+  if (userState.state !== "AWAITING_CLAIM_REASON") return false;
 
   const trxId = Number(userState.payload?.trx_id);
   const productName = String(userState.payload?.product_name || "Produk");
@@ -212,12 +349,16 @@ export async function handleBuyerClaimInput(
   const adminKb = new InlineKeyboard()
     .text("📦 Ambil dari Stok Produk", `adm_claim_stock_${trxId}_${ctx.from.id}`).success()
     .row()
+    .text("💳 Refund / Tambah Saldo", `adm_claim_refund_${trxId}_${ctx.from.id}`).success()
+    .row()
+    .text("💬 Balas / Live Chat di Bot", `adm_claim_chat_${trxId}_${ctx.from.id}`).primary()
+    .row()
     .text("📤 Kirim Manual (.txt / Cookie)", `adm_claim_send_${trxId}_${ctx.from.id}`).primary()
     .row()
     .text("❌ Tolak Claim", `adm_claim_reject_${trxId}_${ctx.from.id}`).danger();
 
   if (ctx.from.username) {
-    adminKb.row().url(`💬 Chat Pembeli (@${ctx.from.username})`, `https://t.me/${ctx.from.username}`).primary();
+    adminKb.row().url(`🔗 DM Pribadi (@${ctx.from.username})`, `https://t.me/${ctx.from.username}`);
   }
 
   try {
@@ -262,6 +403,90 @@ export async function handleAdminClaimInput(
   if (!ctx.from || !isAdmin(ctx.from.id)) return false;
 
   const cancelKb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
+
+  if (userState.state === "ADM_CLAIM_CHAT") {
+    const trxId = Number(userState.payload?.trx_id);
+    const targetUserId = Number(userState.payload?.target_user_id);
+    const productName = String(userState.payload?.product_name || "Produk");
+
+    const photoArr = ctx.message?.photo;
+    const photoFileId = photoArr && photoArr.length > 0 ? photoArr[photoArr.length - 1].file_id : null;
+    const msgText = (ctx.message?.text || ctx.message?.caption || "").trim();
+
+    if (!msgText && !photoFileId) return true;
+
+    const relayText =
+      `👨‍💻 <b>ADMIN (#TRX-${trxId} — ${escapeHtml(productName)}):</b>\n` +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `${escapeHtml(msgText || "(Mengirim foto)")}\n\n` +
+      "<i>💬 Ketik balasan atau kirim foto langsung di sini untuk membalas Admin.</i>";
+
+    const buyerKb = new InlineKeyboard().text("🔚 Selesai Chat", "user_end_claim_chat");
+
+    try {
+      if (photoFileId) {
+        await bot.api.sendPhoto(targetUserId, photoFileId, {
+          caption: relayText,
+          parse_mode: "HTML",
+          reply_markup: buyerKb,
+        });
+      } else {
+        await bot.api.sendMessage(targetUserId, relayText, {
+          parse_mode: "HTML",
+          reply_markup: buyerKb,
+        });
+      }
+
+      // Pastikan state pembeli aktif menerima balasan
+      await setUserState(targetUserId, "USER_CLAIM_CHAT", {
+        trx_id: trxId,
+        product_name: productName,
+      });
+
+      const quickKb = buildLiveChatAdminControls(trxId, targetUserId);
+      await ctx.reply(`✅ <i>Terkirim ke pembeli <code>${targetUserId}</code> (#TRX-${trxId}).</i>`, {
+        parse_mode: "HTML",
+        reply_markup: quickKb,
+      });
+    } catch (err: any) {
+      await ctx.reply(
+        `❌ Gagal mengirim pesan ke pembeli (<code>${targetUserId}</code>): <code>${escapeHtml(err?.message || String(err))}</code>`,
+        { parse_mode: "HTML" }
+      );
+    }
+    return true;
+  }
+
+  if (userState.state === "ADM_CLAIM_REFUND_AMT") {
+    const trxId = Number(userState.payload?.trx_id);
+    const targetUserId = Number(userState.payload?.target_user_id);
+    const productName = String(userState.payload?.product_name || "Produk");
+
+    const raw = (ctx.message?.text || "").trim();
+    const tokens = raw.split(/\s+/);
+    const amount = Number((tokens[0] || "").replace(/[^\d]/g, ""));
+    const note = tokens.slice(1).join(" ");
+
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      await ctx.reply(
+        "⚠️ Masukkan nominal saldo valid > 0 (contoh: <code>2500</code> atau <code>2500 Refund 1 cookie</code>).",
+        { parse_mode: "HTML", reply_markup: cancelKb }
+      );
+      return true;
+    }
+
+    const ok = await executeClaimRefundBalance(bot, ctx, {
+      trxId,
+      targetUserId,
+      productName,
+      amount,
+      note,
+    });
+    if (ok) {
+      await clearUserState(ctx.from.id);
+    }
+    return true;
+  }
 
   if (userState.state === "ADM_CLAIM_STOCK_QTY") {
     const trxId = Number(userState.payload?.trx_id);
@@ -358,6 +583,7 @@ export async function handleAdminClaimInput(
     }
 
     await clearUserState(ctx.from.id);
+    await clearUserState(targetUserId);
 
     const adminDoneKb = new InlineKeyboard().text("⚙️ Panel Admin", "adm_panel").primary();
     await ctx.reply(
@@ -483,6 +709,191 @@ export function registerWarrantyHandlers(bot: Bot): void {
     } catch {
       await ctx.reply(msg, { parse_mode: "HTML", reply_markup: kb });
     }
+  });
+
+  bot.callbackQuery("user_end_claim_chat", async (ctx) => {
+    try {
+      await ctx.answerCallbackQuery({ text: "Sesi chat ditutup." });
+    } catch {}
+    await clearUserState(ctx.from.id);
+    const kb = new InlineKeyboard().text("🏠 Menu Utama", "menu_start").primary();
+    await ctx.reply("✅ <b>Sesi live chat dengan Admin telah diakhiri.</b>", {
+      parse_mode: "HTML",
+      reply_markup: kb,
+    });
+  });
+
+  bot.callbackQuery(/^adm_claim_chat_(\d+)_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) {
+      return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    }
+    try {
+      await ctx.answerCallbackQuery({ text: "💬 Mode Live Chat aktif!" });
+    } catch {}
+
+    const trxId = Number(ctx.match[1]);
+    const targetUserId = Number(ctx.match[2]);
+
+    const { data: trx } = await supabase
+      .from("transactions")
+      .select("user_name, username, products(name)")
+      .eq("id", trxId)
+      .maybeSingle();
+
+    const productName = (trx as any)?.products?.name || "Produk";
+    const buyerName = trx?.user_name || "Pembeli";
+
+    await setUserState(ctx.from.id, "ADM_CLAIM_CHAT", {
+      trx_id: trxId,
+      target_user_id: targetUserId,
+      product_name: productName,
+    });
+
+    await setUserState(targetUserId, "USER_CLAIM_CHAT", {
+      trx_id: trxId,
+      product_name: productName,
+    });
+
+    try {
+      const buyerKb = new InlineKeyboard().text("🔚 Selesai Chat", "user_end_claim_chat");
+      await bot.api.sendMessage(
+        targetUserId,
+        `💬 <b>ADMIN TERHUBUNG UNTUK CLAIM #TRX-${trxId}</b>\n` +
+          "━━━━━━━━━━━━━━━━━━━━━━\n" +
+          `📦 <b>Produk:</b> ${escapeHtml(productName)}\n\n` +
+          "Anda sekarang dapat <b>langsung membalas (teks atau foto screenshot)</b> di chat bot ini untuk berkomunikasi dengan Admin.",
+        { parse_mode: "HTML", reply_markup: buyerKb }
+      );
+    } catch {}
+
+    const controlKb = buildLiveChatAdminControls(trxId, targetUserId);
+    await ctx.reply(
+      `💬 <b>LIVE CHAT AKTIF — #TRX-${trxId}</b>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `👤 <b>Pembeli:</b> ${escapeHtml(buyerName)} (<code>${targetUserId}</code>)\n` +
+        `📦 <b>Produk:</b> ${escapeHtml(productName)}\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "Ketik pesan atau kirim foto di sini — otomatis langsung diteruskan ke pembeli!\n" +
+        "<i>Gunakan tombol di bawah kapan saja untuk ambil stok, tambah/refund saldo, atau akhiri chat.</i>",
+      { parse_mode: "HTML", reply_markup: controlKb }
+    );
+  });
+
+  bot.callbackQuery(/^adm_claim_endchat_(\d+)_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) {
+      return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    }
+    try {
+      await ctx.answerCallbackQuery({ text: "Live Chat diakhiri." });
+    } catch {}
+
+    const trxId = Number(ctx.match[1]);
+    const targetUserId = Number(ctx.match[2]);
+
+    await clearUserState(ctx.from.id);
+    await clearUserState(targetUserId);
+
+    try {
+      const buyerKb = new InlineKeyboard().text("🏠 Menu Utama", "menu_start").primary();
+      await bot.api.sendMessage(
+        targetUserId,
+        `✅ <b>Sesi Live Chat Claim Garansi #TRX-${trxId} telah ditutup oleh Admin.</b>\nTerima kasih!`,
+        { parse_mode: "HTML", reply_markup: buyerKb }
+      );
+    } catch {}
+
+    const adminKb = new InlineKeyboard().text("⚙️ Panel Admin", "adm_panel").primary();
+    await ctx.reply(
+      `🔚 <b>Sesi Live Chat #TRX-${trxId} dengan <code>${targetUserId}</code> telah diakhiri.</b>`,
+      { parse_mode: "HTML", reply_markup: adminKb }
+    );
+  });
+
+  bot.callbackQuery(/^adm_claim_refund_(\d+)_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) {
+      return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    }
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+
+    const trxId = Number(ctx.match[1]);
+    const targetUserId = Number(ctx.match[2]);
+
+    const { data: trx } = await supabase
+      .from("transactions")
+      .select("amount, quantity, products(name)")
+      .eq("id", trxId)
+      .maybeSingle();
+
+    const productName = (trx as any)?.products?.name || "Produk";
+    const trxAmount = Number(trx?.amount || 0);
+    const qty = Math.max(1, Number(trx?.quantity || 1));
+    const perItemAmount = qty > 1 ? Math.round(trxAmount / qty) : 0;
+
+    await setUserState(ctx.from.id, "ADM_CLAIM_REFUND_AMT", {
+      trx_id: trxId,
+      target_user_id: targetUserId,
+      product_name: productName,
+    });
+
+    const kb = new InlineKeyboard();
+    if (trxAmount > 0) {
+      kb.text(`💰 Refund Penuh (${formatRupiah(trxAmount)})`, `adm_claim_refund_exec_${trxId}_${targetUserId}_${trxAmount}`)
+        .success()
+        .row();
+    }
+    if (perItemAmount > 0 && perItemAmount !== trxAmount) {
+      kb.text(`💵 Refund 1 Item (${formatRupiah(perItemAmount)})`, `adm_claim_refund_exec_${trxId}_${targetUserId}_${perItemAmount}`)
+        .primary()
+        .row();
+    }
+    kb.text("💬 Kembali ke Live Chat", `adm_claim_chat_${trxId}_${targetUserId}`).primary()
+      .row()
+      .text("❌ Batal", "adm_cancel_state").danger();
+
+    await ctx.reply(
+      `💳 <b>REFUND / TAMBAH SALDO GARANSI — #TRX-${trxId}</b>\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `👤 <b>ID Pembeli:</b> <code>${targetUserId}</code>\n` +
+        `📦 <b>Produk:</b> ${escapeHtml(productName)} × ${qty}\n` +
+        `🧾 <b>Total Order Awal:</b> ${formatRupiah(trxAmount)}\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "Klik tombol cepat di bawah, atau <b>ketik nominal bebas</b> (contoh: <code>2500</code> atau <code>5000 Kompensasi</code>):",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery(/^adm_claim_refund_exec_(\d+)_(\d+)_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) {
+      return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    }
+    const trxId = Number(ctx.match[1]);
+    const targetUserId = Number(ctx.match[2]);
+    const amount = Number(ctx.match[3]);
+
+    try {
+      await ctx.answerCallbackQuery({ text: "⚡ Menambahkan saldo..." });
+    } catch {}
+
+    const { data: trx } = await supabase
+      .from("transactions")
+      .select("products(name)")
+      .eq("id", trxId)
+      .maybeSingle();
+    const productName = (trx as any)?.products?.name || "Produk";
+
+    await clearUserState(ctx.from.id);
+    try {
+      await ctx.deleteMessage();
+    } catch {}
+
+    await executeClaimRefundBalance(bot, ctx, {
+      trxId,
+      targetUserId,
+      productName,
+      amount,
+    });
   });
 
   bot.callbackQuery(/^adm_claim_stock_(\d+)_(\d+)$/, async (ctx) => {

@@ -973,8 +973,12 @@ bot.on("message:photo", async (ctx) => {
   if (!ctx.from) return;
   const userState = await getUserState(ctx.from.id);
   if (!userState) return;
-  if (userState.state === "AWAITING_CLAIM_REASON") {
+  if (userState.state === "AWAITING_CLAIM_REASON" || userState.state === "USER_CLAIM_CHAT") {
     await handleBuyerClaimInput(bot, ctx, userState);
+    return;
+  }
+  if (userState.state === "ADM_CLAIM_CHAT" && isAdmin(ctx.from.id)) {
+    await handleAdminClaimInput(bot, ctx, userState);
   }
 });
 
@@ -999,7 +1003,7 @@ bot.on("message:text", async (ctx) => {
     return;
   }
 
-  if (userState.state === "AWAITING_CLAIM_REASON") {
+  if (userState.state === "AWAITING_CLAIM_REASON" || userState.state === "USER_CLAIM_CHAT") {
     await handleBuyerClaimInput(bot, ctx, userState);
     return;
   }
