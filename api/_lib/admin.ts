@@ -445,11 +445,17 @@ async function showReduceStockOptions(ctx: Context, productId: number, edit = tr
   kb.text("🔙 Pilih Produk Lain", "adm_del_stock_list")
     .text("⚙️ Panel Admin", "adm_panel");
 
+  const descText = product.description
+    ? escapeHtml(product.description)
+    : "<i>(Belum ada deskripsi)</i>";
+
   const text =
     `📉 <b>KELOLA / HAPUS STOK: ${escapeHtml(product.name)}</b>\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `🆔 <b>ID Produk:</b> #${product.id}\n` +
+    `💵 <b>Harga:</b> ${formatRupiah(product.price)}\n` +
     `📊 <b>Stok Tersedia Saat Ini:</b> <b>${product.stock} item</b>\n` +
+    `📝 <b>Deskripsi:</b>\n${descText}\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     (product.stock > 0
       ? "Pilih tindakan pengurangan/penghapusan stok (nama produk tetap aman di katalog):"
@@ -1745,17 +1751,27 @@ export function registerAdminHandlers(bot: Bot): void {
     try {
       await ctx.answerCallbackQuery();
     } catch {}
+    await clearUserState(ctx.from.id);
     const products = await getActiveProducts();
     const kb = new InlineKeyboard();
+    let summaryLines = "";
+
     for (const p of products) {
       const badge = p.delivery_type === "MANUAL" ? "🤝" : "📄";
       kb.text(`${badge} #${p.id} ${p.name} (Stok: ${p.stock})`, `adm_stock_prod_${p.id}`).primary().row();
+      const rawDesc = (p.description || "Belum ada deskripsi").replace(/\s+/g, " ").trim();
+      const shortDesc = rawDesc.length > 75 ? rawDesc.slice(0, 75) + "..." : rawDesc;
+      const line = `• <b>#${p.id} ${escapeHtml(p.name)}</b> (${formatRupiah(p.price)})\n   📝 <i>${escapeHtml(shortDesc)}</i>\n`;
+      if (summaryLines.length + line.length < 3400) {
+        summaryLines += line;
+      }
     }
     kb.text("🔙 Kembali ke Panel", "adm_panel");
 
     await ctx.editMessageText(
       "📦 <b>TAMBAH STOK PRODUK</b>\n" +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        (summaryLines ? `${summaryLines}━━━━━━━━━━━━━━━━━━━━━━\n` : "") +
         "Pilih produk yang ingin diisi/diubah stoknya:",
       { parse_mode: "HTML", reply_markup: kb }
     );
@@ -1772,14 +1788,24 @@ export function registerAdminHandlers(bot: Bot): void {
       await ctx.answerCallbackQuery();
     } catch {}
 
-    const kb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
+    const kb = new InlineKeyboard()
+      .text("🔙 Ganti Produk Lain", "adm_add_stock_list")
+      .text("❌ Batal", "adm_cancel_state").danger();
+
+    const descText = product.description
+      ? escapeHtml(product.description)
+      : "<i>(Belum ada deskripsi)</i>";
 
     if (product.delivery_type === "MANUAL") {
       await setUserState(ctx.from.id, "ADM_ADD_STOCK_MANUAL", { product_id: product.id });
       await ctx.editMessageText(
         `📦 <b>ATUR STOK MANUAL: ${escapeHtml(product.name)}</b>\n` +
           "━━━━━━━━━━━━━━━━━━━━━━\n" +
-          `📊 <b>Stok Saat Ini:</b> ${product.stock} item\n\n` +
+          `🆔 <b>ID Produk:</b> #${product.id}\n` +
+          `💵 <b>Harga:</b> ${formatRupiah(product.price)}\n` +
+          `📊 <b>Stok Saat Ini:</b> ${product.stock} item\n` +
+          `📝 <b>Deskripsi:</b>\n${descText}\n` +
+          "━━━━━━━━━━━━━━━━━━━━━━\n" +
           "Silakan ketik:\n" +
           "• <code>+10</code> → untuk <b>menambah</b> 10 stok\n" +
           "• <code>-2</code> → untuk <b>mengurangi</b> 2 stok\n" +
@@ -1793,7 +1819,11 @@ export function registerAdminHandlers(bot: Bot): void {
     await ctx.editMessageText(
       `📦 <b>TAMBAH STOK: ${escapeHtml(product.name)}</b>\n` +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
-        `📊 <b>Stok Saat Ini:</b> ${product.stock} item\n\n` +
+        `🆔 <b>ID Produk:</b> #${product.id}\n` +
+        `💵 <b>Harga:</b> ${formatRupiah(product.price)}\n` +
+        `📊 <b>Stok Saat Ini:</b> ${product.stock} item\n` +
+        `📝 <b>Deskripsi:</b>\n${descText}\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
         "Kirim stok dengan salah satu cara:\n" +
         "1. <b>Paste teks langsung</b> (1 baris = 1 item akun/cookie)\n" +
         "2. <b>Upload file .txt</b> langsung ke chat ini\n\n" +
