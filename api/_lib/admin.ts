@@ -171,7 +171,9 @@ function buildAdminPanelKeyboard(restockNotifyOn: boolean, maintenanceOn: boolea
     .text("📊 Laporan Omzet", "adm_report").primary()
     .text("🎟️ Kelola Voucher", "adm_vouchers").primary()
     .row()
-    .text("📢 Broadcast", "adm_broadcast").primary();
+    .text("📢 Broadcast", "adm_broadcast").primary()
+    .text("📣 Rekap Stok Ready", "adm_bc_restock_all").primary()
+    .row();
 
   if (restockNotifyOn) {
     kb.text("🔔 Notif Stok: ON", "adm_toggle_restock_notif").success();
@@ -179,18 +181,17 @@ function buildAdminPanelKeyboard(restockNotifyOn: boolean, maintenanceOn: boolea
     kb.text("🔕 Notif Stok: OFF", "adm_toggle_restock_notif");
   }
 
-  kb.row();
   if (maintenanceOn) {
     kb.text("🚧 Maintenance: ON", "adm_toggle_maintenance").danger();
   } else {
     kb.text("🔧 Maintenance: OFF", "adm_toggle_maintenance");
   }
-  kb.text("🧹 Bersihkan Stok Terjual", "adm_cleanup_stocks");
 
   kb.row()
+    .text("🧹 Bersihkan Stok Terjual", "adm_cleanup_stocks")
     .text("📋 Daftar Produk", "adm_list_prod")
-    .text("🔄 Segarkan", "adm_panel")
     .row()
+    .text("🔄 Segarkan", "adm_panel")
     .text("🏠 Menu Utama", "menu_start");
 
   return kb;
@@ -2371,6 +2372,7 @@ export function registerAdminHandlers(bot: Bot): void {
     const message = payload.message ? String(payload.message) : "";
     const restockProductId = payload.restock_product_id ? Number(payload.restock_product_id) : null;
     const restockProductName = payload.restock_product_name ? String(payload.restock_product_name) : null;
+    const ctaCatalog = payload.cta_catalog === true;
     const lastUserId = Number(payload.last_user_id || 0);
     const totalTarget = Number(payload.total_target || 0);
     let totalSent = Number(payload.total_sent || 0);
@@ -2409,7 +2411,9 @@ export function registerAdminHandlers(bot: Bot): void {
     const replyMarkup =
       restockProductId && restockProductName
         ? new InlineKeyboard().text(`🛒 Beli ${restockProductName}`, `detail_${restockProductId}`).primary()
-        : undefined;
+        : ctaCatalog
+          ? new InlineKeyboard().text("🛍️ Buka Katalog & Beli", "menu_katalog").primary()
+          : undefined;
 
     let chunkSent = 0;
     let chunkFailed = 0;
@@ -2449,6 +2453,7 @@ export function registerAdminHandlers(bot: Bot): void {
       await setUserState(ctx.from.id, "ADM_BROADCAST_NEXT", {
         ...(rawHtml ? { raw_html: rawHtml } : { message }),
         ...(restockProductId ? { restock_product_id: restockProductId, restock_product_name: restockProductName } : {}),
+        ...(ctaCatalog ? { cta_catalog: true } : {}),
         last_user_id: newLastUserId,
         total_target: Math.max(totalTarget, totalProcessed + remaining),
         total_sent: totalSent,
@@ -2487,6 +2492,72 @@ export function registerAdminHandlers(bot: Bot): void {
       { parse_mode: "HTML", reply_markup: kb }
     );
   }
+
+  bot.callbackQuery("adm_bc_restock_all", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+
+    const products = await getActiveProducts();
+    const readyProducts = products.filter((p) => p.stock > 0);
+    if (readyProducts.length === 0) {
+      return ctx.answerCallbackQuery({
+        text: "⚠️ Belum ada produk yang memiliki stok (> 0).",
+        show_alert: true,
+      });
+    }
+
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {}
+
+    const { count: totalUsers } = await supabase
+      .from("users")
+      .select("*", { count: "exact", head: true })
+      .gt("user_id", 0);
+
+    const targetCount = totalUsers || 0;
+    const totalItemsReady = readyProducts.reduce((sum, p) => sum + p.stock, 0);
+
+    const productLines = readyProducts
+      .map((p) => {
+        const { icon, unit } = getProductIconAndUnit(p.name);
+        return `${icon} <b>${escapeHtml(p.name)}</b> — ${formatRupiah(p.price)}/${unit} (Stok: <b>${p.stock}</b>)`;
+      })
+      .join("\n");
+
+    const restockHtml =
+      "🔥 <b>UPDATE STOK READY — TOKO TUMBAL</b>\n" +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `${productLines}\n` +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `📊 <b>Total:</b> ${readyProducts.length} produk tersedia (${totalItemsReady} item ready)\n\n` +
+      "🛒 Ketik /katalog atau tekan tombol di bawah untuk langsung order!\n" +
+      "<i>Stok terbatas — siapa cepat dia dapat.</i>";
+
+    await setUserState(ctx.from.id, "ADM_BROADCAST_CONFIRM", {
+      raw_html: restockHtml,
+      cta_catalog: true,
+      last_user_id: 0,
+      total_target: targetCount,
+      total_sent: 0,
+      total_failed: 0,
+      total_processed: 0,
+    });
+
+    const kb = new InlineKeyboard()
+      .text("🚀 Kirim Rekap Stok ke Semua User", "adm_bc_send").success()
+      .row()
+      .text("❌ Batal", "adm_cancel_state").danger();
+
+    await ctx.editMessageText(
+      "📣 <b>PRATINJAU REKAP STOK READY</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `${restockHtml}\n` +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `👥 <b>Target Penerima:</b> ${targetCount.toLocaleString("id-ID")} pengguna\n` +
+        "<i>(Akan dikirim beserta tombol biru 🛍️ Buka Katalog & Beli)</i>",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+  });
 
   bot.callbackQuery("adm_broadcast", async (ctx) => {
     if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
