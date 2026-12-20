@@ -1,5 +1,5 @@
 import { InlineKeyboard } from "grammy";
-import { ADMIN_URL, ADMIN_USERNAME, escapeHtml, formatRupiah } from "./config.js";
+import { escapeHtml, formatRupiah } from "./config.js";
 
 export const USER_MENU_COMMANDS = [
   { command: "start", description: "Menu Utama & Dashboard" },
@@ -10,7 +10,7 @@ export const USER_MENU_COMMANDS = [
   { command: "voucher", description: "Klaim Kode Voucher / Promo" },
   { command: "garansi", description: "Claim Garansi Produk" },
   { command: "panduan", description: "Panduan Transaksi & Topup" },
-  { command: "bantuan", description: `Hubungi Admin (@${ADMIN_USERNAME})` },
+  { command: "bantuan", description: "Pusat Bantuan & Tiket Admin" },
 ];
 
 export const ADMIN_MENU_COMMANDS = [
@@ -30,7 +30,7 @@ export function buildMainMenuInline(admin: boolean): InlineKeyboard {
     .text("🛡️ Claim Garansi", "menu_garansi").primary()
     .row()
     .text("ℹ️ Panduan", "menu_panduan")
-    .text("💬 Hubungi Admin", "menu_admin")
+    .text("🎫 Hubungi Admin", "menu_admin")
     .row()
     .text("🔄 Segarkan Bot", "menu_start");
 
@@ -59,22 +59,23 @@ export function buildMainMenuText(firstName: string, balance: number): string {
 
 export function buildAdminContactText(userId: number): string {
   return (
-    "👨‍💻 <b>LAYANAN BANTUAN & ADMIN</b>\n" +
+    "🎫 <b>PUSAT BANTUAN & TIKET ADMIN</b>\n" +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
-    `📩 <b>Admin Resmi:</b> @${ADMIN_USERNAME}\n` +
     `🆔 <b>ID Telegram Anda:</b> <code>${userId}</code> <i>(Ketuk untuk menyalin)</i>\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
-    "Hubungi admin untuk:\n" +
+    "Butuh bantuan untuk:\n" +
     "• Kendala pembayaran / topup saldo\n" +
-    "• Klaim garansi atau pemesanan jumlah besar\n\n" +
-    "💡 <i>Sertakan ID Telegram Anda di atas agar admin bisa memproses lebih cepat.</i>"
+    "• Pertanyaan produk atau pemesanan jumlah besar\n" +
+    "• Kendala lainnya\n\n" +
+    "💡 <i>Tekan tombol <b>🎫 Buat Tiket Bantuan</b> di bawah — pesan Anda akan langsung diteruskan dan dibalas oleh Admin di chat bot ini!</i>"
   );
 }
 
 export function buildAdminContactKeyboard(): InlineKeyboard {
   return new InlineKeyboard()
-    .url(`💬 Chat Admin (@${ADMIN_USERNAME})`, ADMIN_URL).primary()
+    .text("🎫 Buat Tiket Bantuan", "support_new").primary()
     .row()
+    .text("🛡️ Claim Garansi", "menu_garansi")
     .text("🔙 Kembali ke Menu", "menu_start");
 }
 

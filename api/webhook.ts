@@ -3,8 +3,6 @@ import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
 import {
   ADMIN_ID,
-  ADMIN_URL,
-  ADMIN_USERNAME,
   BOT_TOKEN,
   escapeHtml,
   formatRupiah,
@@ -48,6 +46,11 @@ import {
   registerWarrantyHandlers,
 } from "./_lib/warranty.js";
 import { handleVoucherStateInput, registerVoucherHandlers } from "./_lib/voucher.js";
+import {
+  handleAdminSupportInput,
+  handleBuyerSupportInput,
+  registerSupportHandlers,
+} from "./_lib/support.js";
 
 const bot = new Bot(BOT_TOKEN);
 
@@ -77,13 +80,12 @@ bot.use(async (ctx, next) => {
         } catch {}
         return;
       }
-      const kb = new InlineKeyboard().url(`💬 Hubungi Admin (@${ADMIN_USERNAME})`, ADMIN_URL).primary();
       await ctx.reply(
         "🚧 <b>TOKO SEDANG MAINTENANCE SEBENTAR</b>\n" +
           "━━━━━━━━━━━━━━━━━━━━━━\n" +
           "Kami sedang melakukan pembaruan stok / perawatan sistem agar layanan makin cepat & lancar.\n\n" +
           "Silakan kembali beberapa menit lagi. Terima kasih atas pengertiannya!",
-        { parse_mode: "HTML", reply_markup: kb }
+        { parse_mode: "HTML" }
       );
       return;
     }
@@ -949,10 +951,11 @@ bot.callbackQuery("menu_admin", async (ctx) => {
   }
 });
 
-// ==================== 7. REGISTER MODUL TOPUP, VOUCHER, GARANSI & ADMIN ====================
+// ==================== 7. REGISTER MODUL TOPUP, VOUCHER, GARANSI, BANTUAN & ADMIN ====================
 registerTopupHandlers(bot);
 registerVoucherHandlers(bot);
 registerWarrantyHandlers(bot);
+registerSupportHandlers(bot);
 registerAdminHandlers(bot);
 
 // ==================== 8. ROUTER STATE INPUT ====================
@@ -977,8 +980,16 @@ bot.on("message:photo", async (ctx) => {
     await handleBuyerClaimInput(bot, ctx, userState);
     return;
   }
+  if (userState.state === "AWAITING_SUPPORT_MSG" || userState.state === "USER_SUPPORT_CHAT") {
+    await handleBuyerSupportInput(bot, ctx, userState);
+    return;
+  }
   if (userState.state === "ADM_CLAIM_CHAT" && isAdmin(ctx.from.id)) {
     await handleAdminClaimInput(bot, ctx, userState);
+    return;
+  }
+  if (userState.state === "ADM_SUPPORT_CHAT" && isAdmin(ctx.from.id)) {
+    await handleAdminSupportInput(bot, ctx, userState);
   }
 });
 
@@ -1008,6 +1019,11 @@ bot.on("message:text", async (ctx) => {
     return;
   }
 
+  if (userState.state === "AWAITING_SUPPORT_MSG" || userState.state === "USER_SUPPORT_CHAT") {
+    await handleBuyerSupportInput(bot, ctx, userState);
+    return;
+  }
+
   if (userState.state === "AWAITING_BUY_QTY") {
     const productId = Number(userState.payload?.product_id);
     const product = await getProductById(productId);
@@ -1034,6 +1050,11 @@ bot.on("message:text", async (ctx) => {
 
   if (userState.state.startsWith("ADM_CLAIM_") && isAdmin(ctx.from.id)) {
     await handleAdminClaimInput(bot, ctx, userState);
+    return;
+  }
+
+  if (userState.state.startsWith("ADM_SUPPORT_") && isAdmin(ctx.from.id)) {
+    await handleAdminSupportInput(bot, ctx, userState);
     return;
   }
 

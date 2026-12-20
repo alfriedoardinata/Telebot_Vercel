@@ -1,5 +1,5 @@
 import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
-import { ADMIN_ID, ADMIN_URL, ADMIN_USERNAME, escapeHtml, formatRupiah, isAdmin } from "./config.js";
+import { ADMIN_ID, escapeHtml, formatRupiah, isAdmin } from "./config.js";
 import { extractShopeeUserId, formatCookieStockLines, summarizeUserIds } from "./cookieFormat.js";
 import { downloadTelegramTextFile } from "./admin.js";
 import {
@@ -379,8 +379,7 @@ export async function handleBuyerClaimInput(
   }
 
   const userKb = new InlineKeyboard()
-    .url(`💬 Chat Admin (@${ADMIN_USERNAME})`, ADMIN_URL).primary()
-    .row()
+    .text("🎫 Buat Tiket Bantuan", "support_new")
     .text("🏠 Menu Utama", "menu_start");
 
   await ctx.reply(
@@ -620,7 +619,7 @@ export async function handleAdminClaimInput(
     await clearUserState(ctx.from.id);
 
     const buyerKb = new InlineKeyboard()
-      .url(`💬 Hubungi Admin (@${ADMIN_USERNAME})`, ADMIN_URL).primary()
+      .text("🎫 Buat Tiket Bantuan", "support_new").primary()
       .row()
       .text("🏠 Menu Utama", "menu_start");
 

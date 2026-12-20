@@ -1,5 +1,5 @@
 import { Bot, InlineKeyboard, InputFile } from "grammy";
-import { ADMIN_ID, ADMIN_URL, ADMIN_USERNAME, escapeHtml, formatRupiah } from "./config.js";
+import { ADMIN_ID, escapeHtml, formatRupiah } from "./config.js";
 import { adminAddUserBalance, supabase, syncProductStock } from "./supabase.js";
 
 export interface FulfillmentResult {
@@ -45,7 +45,7 @@ export async function fulfillPaidOrder(
     const kb = new InlineKeyboard()
       .text("🛍️ Buka Katalog", "menu_katalog").primary()
       .row()
-      .url(`💬 Hubungi Admin (@${ADMIN_USERNAME})`, ADMIN_URL);
+      .text("🎫 Buat Tiket Bantuan", "support_new");
 
     try {
       await bot.api.sendMessage(
@@ -88,10 +88,11 @@ export async function fulfillPaidOrder(
       if (autoRefund) {
         return handleAutoRefund(`Stok tersedia (${candidateItems?.length || 0}) kurang dari jumlah beli (${quantity})`);
       }
+      const kb = new InlineKeyboard().text("🎫 Buat Tiket Bantuan", "support_new").primary();
       await bot.api.sendMessage(
         trx.user_id,
-        `🎉 <b>PEMBAYARAN DITERIMA!</b>\nPesanan <b>#TRX-${trx.id}</b> telah lunas, namun stok otomatis sedang habis. Silakan hubungi @${ADMIN_USERNAME}.`,
-        { parse_mode: "HTML" }
+        `🎉 <b>PEMBAYARAN DITERIMA!</b>\nPesanan <b>#TRX-${trx.id}</b> telah lunas, namun stok otomatis sedang habis. Silakan buat tiket bantuan agar Admin segera memprosesnya.`,
+        { parse_mode: "HTML", reply_markup: kb }
       );
       return { delivered: false, refunded: false };
     }
@@ -206,7 +207,7 @@ export async function fulfillPaidOrder(
   }
 
   const claimKb = new InlineKeyboard()
-    .url(`💬 Klaim ke Admin (@${ADMIN_USERNAME})`, ADMIN_URL).primary()
+    .text("🎫 Buka Tiket Klaim Pesanan", "support_new").primary()
     .row()
     .text("🏠 Menu Utama", "menu_start");
 
@@ -219,7 +220,7 @@ export async function fulfillPaidOrder(
       `💳 <b>Metode:</b> ${paymentLabel}\n` +
       `💵 <b>Total:</b> ${formatRupiah(Number(trx.total_amount || trx.amount))}\n` +
       "━━━━━━━━━━━━━━━━━━━━━━\n" +
-      `Silakan hubungi admin @${ADMIN_USERNAME} dengan menyertakan <b>#TRX-${trx.id}</b> untuk klaim pesanan Anda.`,
+      `Silakan tekan tombol <b>🎫 Buka Tiket Klaim Pesanan</b> di bawah dengan menyertakan <b>#TRX-${trx.id}</b> agar Admin segera memproses pesanan Anda.`,
     { parse_mode: "HTML", reply_markup: claimKb }
   );
 
