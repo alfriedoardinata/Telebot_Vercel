@@ -181,23 +181,35 @@ export async function clearUserState(userId: number): Promise<void> {
 }
 
 const BOT_SETTINGS_USER_ID = 0;
+const SETTINGS_CACHE_TTL_MS = 30_000;
+let cachedSettings: { payload: Record<string, any>; fetchedAt: number } | null = null;
 
 async function getBotSettingsPayload(): Promise<Record<string, any>> {
+  const now = Date.now();
+  if (cachedSettings && now - cachedSettings.fetchedAt < SETTINGS_CACHE_TTL_MS) {
+    return cachedSettings.payload;
+  }
+
   const { data } = await supabase
     .from("user_states")
     .select("payload")
     .eq("user_id", BOT_SETTINGS_USER_ID)
     .maybeSingle();
-  return (data?.payload as Record<string, any>) || {};
+
+  const payload = (data?.payload as Record<string, any>) || {};
+  cachedSettings = { payload, fetchedAt: now };
+  return payload;
 }
 
 async function patchBotSettingsPayload(patch: Record<string, any>): Promise<void> {
   const current = await getBotSettingsPayload();
+  const nextPayload = { ...current, ...patch };
+  cachedSettings = { payload: nextPayload, fetchedAt: Date.now() };
   await supabase.from("user_states").upsert(
     {
       user_id: BOT_SETTINGS_USER_ID,
       state: "BOT_SETTINGS",
-      payload: { ...current, ...patch },
+      payload: nextPayload,
       updated_at: new Date().toISOString(),
     },
     { onConflict: "user_id" }

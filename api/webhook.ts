@@ -93,6 +93,15 @@ bot.use(async (ctx, next) => {
   return next();
 });
 
+// ==================== MIDDLEWARE: INDIKATOR TYPING UNTUK PERINTAH ====================
+bot.use(async (ctx, next) => {
+  const text = ctx.message?.text;
+  if (text && text.startsWith("/")) {
+    void ctx.replyWithChatAction("typing").catch(() => {});
+  }
+  return next();
+});
+
 // ==================== HELPER VIEWS ====================
 async function showMainMenu(ctx: Context, edit = false): Promise<void> {
   if (!ctx.from) return;
@@ -156,12 +165,15 @@ async function showKatalog(ctx: Context, edit = false): Promise<void> {
 
 async function showProfil(ctx: Context, edit = false): Promise<void> {
   if (!ctx.from) return;
-  const user = await ensureUser(ctx.from);
-  const { count: totalOrder } = await supabase
-    .from("transactions")
-    .select("*", { count: "exact", head: true })
-    .eq("user_id", ctx.from.id)
-    .eq("status", "SELESAI");
+  const [user, orderCountRes] = await Promise.all([
+    ensureUser(ctx.from),
+    supabase
+      .from("transactions")
+      .select("*", { count: "exact", head: true })
+      .eq("user_id", ctx.from.id)
+      .eq("status", "SELESAI"),
+  ]);
+  const totalOrder = orderCountRes.count;
 
   const text =
     "👤 <b>PROFIL & SALDO ANDA</b>\n" +
@@ -306,13 +318,12 @@ async function showCheckoutPaymentOptions(
   edit = true
 ): Promise<void> {
   if (!ctx.from) return;
-  const product = await getProductById(productId);
+  const [product, user] = await Promise.all([getProductById(productId), ensureUser(ctx.from)]);
   if (!product || !product.is_active || product.stock < quantity) {
     await ctx.reply("⚠️ Stok produk tidak mencukupi atau produk sudah tidak tersedia.");
     return;
   }
 
-  const user = await ensureUser(ctx.from);
   const pricing = calculateOrderPricing(product, quantity);
   const subtotal = pricing.subtotal;
   const saldoCukup = user.balance >= subtotal;
@@ -366,15 +377,8 @@ async function showCheckoutPaymentOptions(
 // ==================== 1. COMMANDS MENU BIRU GARIS 3 (≡ Menu) ====================
 bot.command("start", async (ctx) => {
   if (!ctx.from) return;
-  await clearUserState(ctx.from.id);
-  const user = await ensureUser(ctx.from);
+  const [, user] = await Promise.all([clearUserState(ctx.from.id), ensureUser(ctx.from)]);
   const admin = isAdmin(ctx.from.id);
-
-  // Hapus keyboard bawah lama secara bersih (tanpa meninggalkan pesan sampah)
-  try {
-    const tmp = await ctx.reply("✨", { reply_markup: { remove_keyboard: true } });
-    await ctx.api.deleteMessage(ctx.chat.id, tmp.message_id);
-  } catch {}
 
   // Tampilkan Dashboard bersih + tombol inline berwarna
   await ctx.reply(buildMainMenuText(user.first_name || "Kak", user.balance), {
@@ -383,67 +387,67 @@ bot.command("start", async (ctx) => {
   });
 });
 
+bot.command("syncmenu", async (ctx) => {
+  if (!ctx.from || !isAdmin(ctx.from.id)) return;
+  await setupTelegramMenuButton();
+  await ctx.reply("✅ Tombol biru <b>≡ Menu</b> & daftar perintah berhasil disinkronkan ke Telegram!", {
+    parse_mode: "HTML",
+  });
+});
+
 bot.command("katalog", async (ctx) => {
   if (!ctx.from) return;
-  await clearUserState(ctx.from.id);
-  await showKatalog(ctx, false);
+  await Promise.all([clearUserState(ctx.from.id), showKatalog(ctx, false)]);
 });
 
 bot.command("profil", async (ctx) => {
   if (!ctx.from) return;
-  await clearUserState(ctx.from.id);
-  await showProfil(ctx, false);
+  await Promise.all([clearUserState(ctx.from.id), showProfil(ctx, false)]);
 });
 
 bot.command("riwayat", async (ctx) => {
   if (!ctx.from) return;
-  await clearUserState(ctx.from.id);
-  await showRiwayatPesanan(ctx, false);
+  await Promise.all([clearUserState(ctx.from.id), showRiwayatPesanan(ctx, false)]);
 });
 
 bot.command("panduan", async (ctx) => {
   if (!ctx.from) return;
-  await clearUserState(ctx.from.id);
   const kb = new InlineKeyboard()
     .text("🛍️ Mulai Beli", "menu_katalog").primary()
     .text("💰 Topup Saldo", "menu_topup").primary()
     .row()
     .text("🔙 Kembali ke Menu", "menu_start");
-  await ctx.reply(buildPanduanText(), { parse_mode: "HTML", reply_markup: kb });
+  await Promise.all([
+    clearUserState(ctx.from.id),
+    ctx.reply(buildPanduanText(), { parse_mode: "HTML", reply_markup: kb }),
+  ]);
 });
 
 bot.command("bantuan", async (ctx) => {
   if (!ctx.from) return;
-  await clearUserState(ctx.from.id);
-  await ctx.reply(buildAdminContactText(ctx.from.id), {
-    parse_mode: "HTML",
-    reply_markup: buildAdminContactKeyboard(),
-  });
+  await Promise.all([
+    clearUserState(ctx.from.id),
+    ctx.reply(buildAdminContactText(ctx.from.id), {
+      parse_mode: "HTML",
+      reply_markup: buildAdminContactKeyboard(),
+    }),
+  ]);
 });
 
 bot.callbackQuery("menu_start", async (ctx) => {
-  try {
-    await ctx.answerCallbackQuery();
-  } catch {}
-  await clearUserState(ctx.from.id);
-  await showMainMenu(ctx, true);
+  void ctx.answerCallbackQuery({ text: "⏳ Memuat menu utama..." }).catch(() => {});
+  await Promise.all([clearUserState(ctx.from.id), showMainMenu(ctx, true)]);
 });
 
 bot.callbackQuery("cancel_state", async (ctx) => {
-  try {
-    await ctx.answerCallbackQuery({ text: "Dibatalkan." });
-  } catch {}
-  await clearUserState(ctx.from.id);
-  await showMainMenu(ctx, true);
+  void ctx.answerCallbackQuery({ text: "Dibatalkan." }).catch(() => {});
+  await Promise.all([clearUserState(ctx.from.id), showMainMenu(ctx, true)]);
 });
 
 // ==================== 2. MENU: KATALOG & DETAIL PRODUK ====================
 bot.callbackQuery("menu_katalog", async (ctx) => {
-  try {
-    await ctx.answerCallbackQuery();
-  } catch {}
-  await clearUserState(ctx.from.id);
-  await showKatalog(ctx, true);
+  void ctx.answerCallbackQuery({ text: "⏳ Membuka katalog..." }).catch(() => {});
+  await Promise.all([clearUserState(ctx.from.id), showKatalog(ctx, true)]);
 });
 
 bot.callbackQuery(/^stok_habis_/, async (ctx) => {
@@ -452,17 +456,14 @@ bot.callbackQuery(/^stok_habis_/, async (ctx) => {
 
 bot.callbackQuery(/^detail_(\d+)$/, async (ctx) => {
   const productId = Number(ctx.match[1]);
-  await clearUserState(ctx.from.id);
+  const [, product] = await Promise.all([clearUserState(ctx.from.id), getProductById(productId)]);
 
-  const product = await getProductById(productId);
   if (!product || !product.is_active || product.stock <= 0) {
     await ctx.answerCallbackQuery({ text: "⚠️ Produk tidak ditemukan atau stok kosong.", show_alert: true });
     return;
   }
 
-  try {
-    await ctx.answerCallbackQuery();
-  } catch {}
+  void ctx.answerCallbackQuery().catch(() => {});
 
   const keyboard = new InlineKeyboard();
   const opsiJumlah = [1, 2, 5, 10].filter((jml) => jml <= product.stock);
@@ -534,9 +535,7 @@ bot.callbackQuery(/^custom_qty_(\d+)$/, async (ctx) => {
 bot.callbackQuery(/^checkout_(\d+)_(\d+)$/, async (ctx) => {
   const productId = Number(ctx.match[1]);
   const qty = Number(ctx.match[2]);
-  try {
-    await ctx.answerCallbackQuery();
-  } catch {}
+  void ctx.answerCallbackQuery({ text: "⏳ Menyiapkan checkout..." }).catch(() => {});
   await showCheckoutPaymentOptions(ctx, productId, qty, true);
 });
 
@@ -545,22 +544,37 @@ bot.callbackQuery(/^pay_saldo_(\d+)_(\d+)$/, async (ctx) => {
   const productId = Number(ctx.match[1]);
   const quantity = Number(ctx.match[2]);
 
-  try {
-    await ctx.answerCallbackQuery({ text: "⚡ Memproses pembayaran saldo..." });
-  } catch {}
+  void ctx.answerCallbackQuery({ text: "⚡ Memproses pembayaran saldo..." }).catch(() => {});
+  void ctx.replyWithChatAction("upload_document").catch(() => {});
 
-  const product = await getProductById(productId);
+  const [loadingMsg, product] = await Promise.all([
+    ctx
+      .reply("⏳ <b>Memproses pembayaran saldo & menyiapkan berkas...</b>\n<i>Mohon tunggu sebentar...</i>", {
+        parse_mode: "HTML",
+      })
+      .catch(() => null),
+    getProductById(productId),
+    ensureUser(ctx.from),
+  ]);
+
+  const deleteLoadingMsg = async () => {
+    if (loadingMsg && ctx.chat) {
+      await ctx.api.deleteMessage(ctx.chat.id, loadingMsg.message_id).catch(() => {});
+    }
+  };
+
   if (!product || !product.is_active || product.stock < quantity) {
+    await deleteLoadingMsg();
     await ctx.reply("⚠️ Maaf, stok produk tidak mencukupi.");
     return;
   }
 
   const { subtotal } = calculateOrderPricing(product, quantity);
-  await ensureUser(ctx.from);
 
   // Atomic balance deduction (mustahil saldo minus walau klik ganda!)
   const deduction = await deductUserBalance(ctx.from.id, subtotal);
   if (!deduction.success) {
+    await deleteLoadingMsg();
     const kb = new InlineKeyboard().text("💰 Topup Saldo Sekarang", "menu_topup").primary();
     await ctx.reply(
       `⚠️ <b>Saldo tidak mencukupi!</b>\n` +
@@ -600,13 +614,15 @@ bot.callbackQuery(/^pay_saldo_(\d+)_(\d+)$/, async (ctx) => {
       p_note: "Gagal mencatat transaksi saldo",
       p_invoice: `REFUND-ERR-${Date.now()}`,
     });
+    await deleteLoadingMsg();
     await ctx.reply("❌ Terjadi kesalahan sistem. Saldo Anda telah dikembalikan otomatis.");
     return;
   }
 
-  try {
-    await ctx.deleteMessage();
-  } catch {}
+  await Promise.all([
+    deleteLoadingMsg(),
+    ctx.deleteMessage().catch(() => {}),
+  ]);
 
   await fulfillPaidOrder(bot, newTrx, { autoRefundOnOutOfStock: true });
 });
@@ -616,21 +632,37 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
   const productId = Number(ctx.match[1]);
   const quantity = Number(ctx.match[2]);
 
-  try {
-    await ctx.answerCallbackQuery({ text: "⚡ Memeriksa & menyiapkan QRIS..." });
-  } catch {}
+  void ctx.answerCallbackQuery({ text: "⏳ Menyiapkan QRIS..." }).catch(() => {});
+  void ctx.replyWithChatAction("upload_photo").catch(() => {});
+
+  const loadingMsg = await ctx
+    .reply("⏳ <b>Sedang menyiapkan QRIS pembayaran...</b>\n<i>Mohon tunggu sebentar...</i>", {
+      parse_mode: "HTML",
+    })
+    .catch(() => null);
+
+  const deleteLoadingMsg = async () => {
+    if (loadingMsg && ctx.chat) {
+      await ctx.api.deleteMessage(ctx.chat.id, loadingMsg.message_id).catch(() => {});
+    }
+  };
 
   const allowed = await checkQrisCreationAllowed(ctx, ctx.from.id);
-  if (!allowed) return;
+  if (!allowed) {
+    await deleteLoadingMsg();
+    return;
+  }
 
-  const product = await getProductById(productId);
+  const [product] = await Promise.all([getProductById(productId), ensureUser(ctx.from)]);
   if (!product || !product.is_active || product.stock < quantity) {
+    await deleteLoadingMsg();
     await ctx.reply("⚠️ Stok tidak mencukupi untuk jumlah pembelian ini.");
     return;
   }
 
   const { subtotal } = calculateOrderPricing(product, quantity);
   if (subtotal < MIN_QRIS_AMOUNT || subtotal > MAX_QRIS_AMOUNT) {
+    await deleteLoadingMsg();
     const kb = new InlineKeyboard().text("💰 Topup Saldo", "menu_topup").primary();
     await ctx.reply(
       `⚠️ Pembayaran QRIS langsung hanya untuk nominal <b>${formatRupiah(MIN_QRIS_AMOUNT)}</b> – <b>${formatRupiah(MAX_QRIS_AMOUNT)}</b>. Silakan gunakan pembayaran Saldo.`,
@@ -639,7 +671,6 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
     return;
   }
 
-  await ensureUser(ctx.from);
   const suffix = `${Date.now().toString().slice(-6)}${Math.floor(Math.random() * 90 + 10)}`;
   const orderId = `TT-TRX-${ctx.from.id}-${suffix}`;
 
@@ -653,6 +684,7 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
     });
   } catch (err: any) {
     console.error("createCashiPayment order error:", err);
+    await deleteLoadingMsg();
     await ctx.reply("❌ Gagal membuat tagihan QRIS. Silakan coba lagi atau bayar pakai Saldo.");
     return;
   }
@@ -678,6 +710,7 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
 
   if (error || !newTrx) {
     console.error("Insert trx QRIS error:", error);
+    await deleteLoadingMsg();
     await ctx.reply("❌ Gagal membuat transaksi. Silakan coba kembali.");
     return;
   }
@@ -705,9 +738,10 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
     "2. Setelah transfer berhasil, tekan tombol <b>🔄 Cek Pembayaran</b> di bawah agar produk langsung dikirim.\n" +
     `3. QRIS otomatis kadaluarsa dalam <b>${QRIS_EXPIRE_MINUTES} menit</b> jika belum dibayar.`;
 
-  try {
-    await ctx.deleteMessage();
-  } catch {}
+  await Promise.all([
+    deleteLoadingMsg(),
+    ctx.deleteMessage().catch(() => {}),
+  ]);
 
   await ctx.replyWithPhoto(new InputFile(payment.qrBuffer, `${payment.orderId}.png`), {
     caption: teksInvoice,
@@ -720,25 +754,36 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
 bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
   const trxId = Number(ctx.match[1]);
 
-  try {
-    await ctx.answerCallbackQuery({ text: "🔍 Memeriksa status pembayaran..." });
-  } catch {}
+  void ctx.answerCallbackQuery({ text: "🔍 Memeriksa status pembayaran..." }).catch(() => {});
+  void ctx.replyWithChatAction("typing").catch(() => {});
 
-  const { data: trx } = await supabase
-    .from("transactions")
-    .select("*, products(*)")
-    .eq("id", trxId)
-    .maybeSingle();
+  const [loadingMsg, trxRes] = await Promise.all([
+    ctx
+      .reply("🔍 <b>Sedang memeriksa status pembayaran...</b>", { parse_mode: "HTML" })
+      .catch(() => null),
+    supabase
+      .from("transactions")
+      .select("*, products(*)")
+      .eq("id", trxId)
+      .maybeSingle(),
+  ]);
+
+  const deleteLoadingMsg = async () => {
+    if (loadingMsg && ctx.chat) {
+      await ctx.api.deleteMessage(ctx.chat.id, loadingMsg.message_id).catch(() => {});
+    }
+  };
+
+  const trx = trxRes.data;
 
   if (!trx || Number(trx.user_id) !== ctx.from.id) {
+    await deleteLoadingMsg();
     await ctx.reply("❌ Transaksi tidak ditemukan.");
     return;
   }
 
   if (trx.status === "SELESAI") {
-    try {
-      await ctx.deleteMessage();
-    } catch {}
+    await Promise.all([deleteLoadingMsg(), ctx.deleteMessage().catch(() => {})]);
     await ctx.reply("✅ <b>Pembayaran lunas! Produk telah dikirimkan ke chat ini.</b>", {
       parse_mode: "HTML",
     });
@@ -746,11 +791,13 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
   }
 
   if (trx.status === "REFUND_SALDO") {
+    await deleteLoadingMsg();
     await ctx.reply("↩️ Transaksi ini sudah di-refund otomatis ke Saldo Bot Anda karena stok habis.");
     return;
   }
 
   if (trx.status === "BATAL" || trx.status === "DITOLAK" || trx.status === "EXPIRED") {
+    await deleteLoadingMsg();
     await ctx.reply(`⚠️ Pesanan ini sudah berstatus <b>${escapeHtml(trx.status)}</b>.`, {
       parse_mode: "HTML",
     });
@@ -765,6 +812,7 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
       statusRes = await checkCashiStatus(orderKey);
     } catch (err: any) {
       console.error("checkCashiStatus order error:", err);
+      await deleteLoadingMsg();
       await ctx.reply("⚠️ Gagal menghubungi server pembayaran. Coba klik <b>🔄 Cek Pembayaran</b> beberapa detik lagi.", {
         parse_mode: "HTML",
       });
@@ -776,9 +824,7 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
     if (statusRes.isPaid) {
       // Atomic claim: 100% cegah dobel kirim file .txt!
       const claimed = await claimTransactionPaid(Number(trx.id));
-      try {
-        await ctx.deleteMessage();
-      } catch {}
+      await Promise.all([deleteLoadingMsg(), ctx.deleteMessage().catch(() => {})]);
       if (!claimed) {
         await ctx.reply("✅ Pesanan ini sudah diproses dan dikirimkan.");
         return;
@@ -794,9 +840,7 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
         .update({ status: "EXPIRED" })
         .eq("id", trx.id)
         .eq("status", "MENUNGGU_PEMBAYARAN");
-      try {
-        await ctx.deleteMessage();
-      } catch {}
+      await Promise.all([deleteLoadingMsg(), ctx.deleteMessage().catch(() => {})]);
       const kb = new InlineKeyboard().text("🛍️ Buka Katalog", "menu_katalog").primary();
       await ctx.reply(
         `⌛ <b>Invoice pesanan telah kadaluarsa (melewati batas ${QRIS_EXPIRE_MINUTES} menit).</b> Silakan buat pesanan baru.`,
@@ -808,6 +852,7 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
       return;
     }
 
+    await deleteLoadingMsg();
     await ctx.reply(
       "⏳ <b>MENUNGGU PEMBAYARAN</b>\n" +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -820,6 +865,7 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
   }
 
   // Fallback transaksi lama
+  await deleteLoadingMsg();
   await ctx.reply(
     "⏳ <b>MENUNGGU PEMBAYARAN</b>\n" +
       "━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -832,9 +878,8 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
 bot.callbackQuery(/^batal_(\d+)$/, async (ctx) => {
   const trxId = Number(ctx.match[1]);
 
-  try {
-    await ctx.answerCallbackQuery({ text: "Memproses pembatalan..." });
-  } catch {}
+  void ctx.answerCallbackQuery({ text: "⏳ Memproses pembatalan..." }).catch(() => {});
+  void ctx.replyWithChatAction("typing").catch(() => {});
 
   const { data: trx } = await supabase
     .from("transactions")
@@ -894,33 +939,22 @@ bot.callbackQuery(/^batal_(\d+)$/, async (ctx) => {
 
 // ==================== 6. MENU PROFIL, RIWAYAT, PANDUAN, ADMIN ====================
 bot.callbackQuery("menu_profil", async (ctx) => {
-  try {
-    await ctx.answerCallbackQuery();
-  } catch {}
-  await clearUserState(ctx.from.id);
-  await showProfil(ctx, true);
+  void ctx.answerCallbackQuery({ text: "⏳ Memuat profil..." }).catch(() => {});
+  await Promise.all([clearUserState(ctx.from.id), showProfil(ctx, true)]);
 });
 
 bot.callbackQuery("menu_riwayat", async (ctx) => {
-  try {
-    await ctx.answerCallbackQuery();
-  } catch {}
-  await clearUserState(ctx.from.id);
-  await showRiwayatPesanan(ctx, true);
+  void ctx.answerCallbackQuery({ text: "⏳ Memuat riwayat..." }).catch(() => {});
+  await Promise.all([clearUserState(ctx.from.id), showRiwayatPesanan(ctx, true)]);
 });
 
 bot.callbackQuery("menu_riwayat_topup", async (ctx) => {
-  try {
-    await ctx.answerCallbackQuery();
-  } catch {}
-  await clearUserState(ctx.from.id);
-  await showRiwayatTopup(ctx, true);
+  void ctx.answerCallbackQuery({ text: "⏳ Memuat riwayat topup..." }).catch(() => {});
+  await Promise.all([clearUserState(ctx.from.id), showRiwayatTopup(ctx, true)]);
 });
 
 bot.callbackQuery("menu_panduan", async (ctx) => {
-  try {
-    await ctx.answerCallbackQuery();
-  } catch {}
+  void ctx.answerCallbackQuery().catch(() => {});
   const keyboard = new InlineKeyboard()
     .text("🛍️ Mulai Beli", "menu_katalog").primary()
     .text("💰 Topup Saldo", "menu_topup").primary()
@@ -935,9 +969,7 @@ bot.callbackQuery("menu_panduan", async (ctx) => {
 });
 
 bot.callbackQuery("menu_admin", async (ctx) => {
-  try {
-    await ctx.answerCallbackQuery();
-  } catch {}
+  void ctx.answerCallbackQuery().catch(() => {});
   try {
     await ctx.editMessageText(buildAdminContactText(ctx.from.id), {
       reply_markup: buildAdminContactKeyboard(),
@@ -1082,13 +1114,15 @@ function isValidTelegramSecret(req: VercelRequest): boolean {
 
 async function setupTelegramMenuButton() {
   try {
-    await bot.api.setMyCommands(USER_MENU_COMMANDS);
-    await bot.api.setMyCommands(ADMIN_MENU_COMMANDS, {
-      scope: { type: "chat", chat_id: ADMIN_ID },
-    });
-    await bot.api.setChatMenuButton({
-      menu_button: { type: "commands" },
-    });
+    await Promise.all([
+      bot.api.setMyCommands(USER_MENU_COMMANDS),
+      bot.api.setMyCommands(ADMIN_MENU_COMMANDS, {
+        scope: { type: "chat", chat_id: ADMIN_ID },
+      }),
+      bot.api.setChatMenuButton({
+        menu_button: { type: "commands" },
+      }),
+    ]);
   } catch (err) {
     console.error("setupTelegramMenuButton warning:", err);
   }
@@ -1103,7 +1137,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     try {
       if (!isBotInitialized) {
         await bot.init();
-        await setupTelegramMenuButton();
         isBotInitialized = true;
       }
       await bot.handleUpdate(req.body);

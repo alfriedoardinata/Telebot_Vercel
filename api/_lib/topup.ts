@@ -252,11 +252,8 @@ export function registerTopupHandlers(bot: Bot): void {
   });
 
   bot.callbackQuery("menu_topup", async (ctx) => {
-    try {
-      await ctx.answerCallbackQuery();
-    } catch {}
-    await clearUserState(ctx.from.id);
-    await showTopupMenu(ctx, true);
+    void ctx.answerCallbackQuery({ text: "⏳ Memuat menu topup..." }).catch(() => {});
+    await Promise.all([clearUserState(ctx.from.id), showTopupMenu(ctx, true)]);
   });
 
   bot.callbackQuery(/^topup_nom_(\d+)$/, async (ctx) => {
@@ -265,11 +262,20 @@ export function registerTopupHandlers(bot: Bot): void {
       await ctx.answerCallbackQuery({ text: "Nominal tidak valid.", show_alert: true });
       return;
     }
-    try {
-      await ctx.answerCallbackQuery({ text: "⚡ Memeriksa & membuat QRIS..." });
-    } catch {}
-    await clearUserState(ctx.from.id);
+    void ctx.answerCallbackQuery({ text: "⚡ Menyiapkan QRIS..." }).catch(() => {});
+    void ctx.replyWithChatAction("upload_photo").catch(() => {});
+
+    const [waitMsg] = await Promise.all([
+      ctx.reply("⏳ <b>Sedang menyiapkan QRIS topup...</b>\n<i>Mohon tunggu sebentar...</i>", {
+        parse_mode: "HTML",
+      }),
+      clearUserState(ctx.from.id),
+    ]);
+
     const created = await createAndSendTopupInvoice(ctx, amount);
+    try {
+      await ctx.api.deleteMessage(ctx.chat!.id, waitMsg.message_id);
+    } catch {}
     if (created) {
       try {
         await ctx.deleteMessage();
@@ -278,9 +284,7 @@ export function registerTopupHandlers(bot: Bot): void {
   });
 
   bot.callbackQuery("topup_custom", async (ctx) => {
-    try {
-      await ctx.answerCallbackQuery();
-    } catch {}
+    void ctx.answerCallbackQuery({ text: "⏳ Memeriksa..." }).catch(() => {});
     const allowed = await checkQrisCreationAllowed(ctx, ctx.from.id);
     if (!allowed) return;
 
@@ -300,22 +304,29 @@ export function registerTopupHandlers(bot: Bot): void {
 
   bot.callbackQuery(/^topup_cek_(\d+)$/, async (ctx) => {
     const topupId = Number(ctx.match[1]);
-    try {
-      await ctx.answerCallbackQuery({ text: "🔍 Memeriksa status pembayaran..." });
-    } catch {}
+    void ctx.answerCallbackQuery({ text: "🔍 Mengecek status pembayaran..." }).catch(() => {});
+    void ctx.replyWithChatAction("typing").catch(() => {});
 
-    const { data: topup } = await supabase
-      .from("topups")
-      .select("*")
-      .eq("id", topupId)
-      .maybeSingle();
+    const [loadingMsg, topupRes] = await Promise.all([
+      ctx.reply("🔍 <b>Sedang memeriksa status pembayaran...</b>", { parse_mode: "HTML" }),
+      supabase.from("topups").select("*").eq("id", topupId).maybeSingle(),
+    ]);
 
+    const removeLoading = async () => {
+      try {
+        await ctx.api.deleteMessage(ctx.chat!.id, loadingMsg.message_id);
+      } catch {}
+    };
+
+    const topup = topupRes.data;
     if (!topup || Number(topup.user_id) !== ctx.from.id) {
+      await removeLoading();
       await ctx.reply("❌ Data topup tidak ditemukan.");
       return;
     }
 
     if (topup.status === "PAID") {
+      await removeLoading();
       try {
         await ctx.deleteMessage();
       } catch {}
@@ -327,6 +338,7 @@ export function registerTopupHandlers(bot: Bot): void {
     }
 
     if (topup.status === "CANCELLED" || topup.status === "EXPIRED") {
+      await removeLoading();
       await ctx.reply(
         `⚠️ Tagihan topup <code>${escapeHtml(topup.invoice)}</code> sudah berstatus <b>${topup.status}</b>.`,
         { parse_mode: "HTML" }
@@ -340,12 +352,15 @@ export function registerTopupHandlers(bot: Bot): void {
       statusRes = await checkCashiStatus(orderKey);
     } catch (err: any) {
       console.error("checkCashiStatus topup error:", err);
+      await removeLoading();
       await ctx.reply(
         "⚠️ Gagal menghubungi server pembayaran. Silakan tekan <b>🔄 Cek Status</b> lagi beberapa detik kemudian.",
         { parse_mode: "HTML" }
       );
       return;
     }
+
+    await removeLoading();
 
     if (statusRes.isPaid) {
       await finalizePaidTopup(bot, ctx, topup);

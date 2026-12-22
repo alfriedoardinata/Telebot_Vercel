@@ -155,6 +155,7 @@ export async function fulfillPaidOrder(
       .row()
       .text("🏠 Menu Utama", "menu_start");
 
+    void bot.api.sendChatAction(trx.user_id, "upload_document").catch(() => {});
     await bot.api.sendDocument(trx.user_id, new InputFile(fileBuffer, `${namaFile}_TRX${trx.id}.txt`), {
       caption: pesanPengiriman,
       parse_mode: "HTML",

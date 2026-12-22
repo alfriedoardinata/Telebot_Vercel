@@ -562,6 +562,7 @@ export async function handleAdminClaimInput(
       .text("🏠 Menu Utama", "menu_start");
 
     try {
+      void bot.api.sendChatAction(targetUserId, "upload_document").catch(() => {});
       await bot.api.sendDocument(targetUserId, new InputFile(fileBuffer, fileName), {
         caption:
           `🛡️ <b>CLAIM GARANSI DISETUJUI — #TRX-${trxId}</b>\n` +
@@ -647,16 +648,12 @@ export async function handleAdminClaimInput(
 export function registerWarrantyHandlers(bot: Bot): void {
   bot.command("garansi", async (ctx) => {
     if (!ctx.from) return;
-    await clearUserState(ctx.from.id);
-    await showWarrantyOrderList(ctx, false);
+    await Promise.all([clearUserState(ctx.from.id), showWarrantyOrderList(ctx, false)]);
   });
 
   bot.callbackQuery("menu_garansi", async (ctx) => {
-    try {
-      await ctx.answerCallbackQuery();
-    } catch {}
-    await clearUserState(ctx.from.id);
-    await showWarrantyOrderList(ctx, true);
+    void ctx.answerCallbackQuery({ text: "⏳ Memuat daftar pesanan..." }).catch(() => {});
+    await Promise.all([clearUserState(ctx.from.id), showWarrantyOrderList(ctx, true)]);
   });
 
   bot.callbackQuery(/^claim_trx_(\d+)$/, async (ctx) => {
