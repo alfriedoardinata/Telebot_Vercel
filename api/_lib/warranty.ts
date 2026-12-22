@@ -652,7 +652,7 @@ export function registerWarrantyHandlers(bot: Bot): void {
   });
 
   bot.callbackQuery("menu_garansi", async (ctx) => {
-    void ctx.answerCallbackQuery({ text: "⏳ Memuat daftar pesanan..." }).catch(() => {});
+    void ctx.answerCallbackQuery().catch(() => {});
     await Promise.all([clearUserState(ctx.from.id), showWarrantyOrderList(ctx, true)]);
   });
 
