@@ -15,16 +15,25 @@ import {
 } from "./_lib/config.js";
 import {
   calculateOrderPricing,
+  calculatePercentDiscount,
   claimTransactionPaid,
   clearUserState,
   deductUserBalance,
+  DiscountVoucherSummary,
   ensureUser,
+  finalizeDiscountVoucherByTrx,
   getActiveProducts,
   getMaintenanceMode,
   getProductById,
+  getUserActiveDiscountVouchers,
   getUserState,
+  linkDiscountVoucherToTransaction,
+  previewDiscountVoucherForUser,
+  releaseDiscountVoucher,
+  releaseDiscountVoucherByTrx,
   setUserState,
   supabase,
+  useOrReserveDiscountVoucher,
 } from "./_lib/supabase.js";
 import { checkCashiStatus, createCashiPayment } from "./_lib/cashi.js";
 import { checkQrisCreationAllowed } from "./_lib/qrisGuard.js";
@@ -45,7 +54,11 @@ import {
   handleBuyerClaimInput,
   registerWarrantyHandlers,
 } from "./_lib/warranty.js";
-import { handleVoucherStateInput, registerVoucherHandlers } from "./_lib/voucher.js";
+import {
+  formatDiscountLabel,
+  handleVoucherStateInput,
+  registerVoucherHandlers,
+} from "./_lib/voucher.js";
 import {
   handleAdminSupportInput,
   handleBuyerSupportInput,
@@ -156,15 +169,24 @@ async function showKatalog(ctx: Context, edit = false): Promise<void> {
 
 async function showProfil(ctx: Context, edit = false): Promise<void> {
   if (!ctx.from) return;
-  const [user, orderCountRes] = await Promise.all([
+  const [user, orderCountRes, activeDiscounts] = await Promise.all([
     ensureUser(ctx.from),
     supabase
       .from("transactions")
       .select("*", { count: "exact", head: true })
       .eq("user_id", ctx.from.id)
       .eq("status", "SELESAI"),
+    getUserActiveDiscountVouchers(ctx.from.id),
   ]);
   const totalOrder = orderCountRes.count;
+
+  const voucherLine =
+    activeDiscounts.length > 0
+      ? `🎟️ <b>Voucher Diskon Aktif:</b> ${activeDiscounts
+          .slice(0, 3)
+          .map((v) => `<code>${escapeHtml(v.code)}</code> (${v.discountPercent}%)`)
+          .join(", ")}\n`
+      : "";
 
   const text =
     "👤 <b>PROFIL & SALDO ANDA</b>\n" +
@@ -174,6 +196,7 @@ async function showProfil(ctx: Context, edit = false): Promise<void> {
     `🆔 <b>ID Telegram:</b> <code>${user.user_id}</code> <i>(Ketuk untuk menyalin)</i>\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `💰 <b>Saldo Saat Ini:</b> <code>${formatRupiah(user.balance)}</code>\n` +
+    voucherLine +
     `🛍️ <b>Total Pesanan Sukses:</b> ${totalOrder || 0} transaksi\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     "💡 <i>Jika ada kendala, salin ID Telegram di atas lalu kirim ke Admin.</i>";
@@ -306,7 +329,8 @@ async function showCheckoutPaymentOptions(
   ctx: Context,
   productId: number,
   quantity: number,
-  edit = true
+  edit = true,
+  options?: { voucherCode?: string | null }
 ): Promise<void> {
   if (!ctx.from) return;
   const [product, user] = await Promise.all([getProductById(productId), ensureUser(ctx.from)]);
@@ -317,12 +341,49 @@ async function showCheckoutPaymentOptions(
 
   const pricing = calculateOrderPricing(product, quantity);
   const subtotal = pricing.subtotal;
-  const saldoCukup = user.balance >= subtotal;
-  const qrisValid = subtotal >= MIN_QRIS_AMOUNT && subtotal <= MAX_QRIS_AMOUNT;
+
+  // Tentukan voucher diskon persenan yang terpasang (manual atau otomatis dari dompet /voucher)
+  let appliedVoucher: DiscountVoucherSummary | null = null;
+  if (options?.voucherCode === null) {
+    appliedVoucher = null;
+  } else if (typeof options?.voucherCode === "string" && options.voucherCode.trim()) {
+    const check = await previewDiscountVoucherForUser(options.voucherCode, ctx.from.id);
+    if (check.ok && check.voucher) {
+      appliedVoucher = check.voucher;
+    }
+  } else {
+    const claimedList = await getUserActiveDiscountVouchers(ctx.from.id);
+    if (claimedList.length > 0) {
+      let best: DiscountVoucherSummary | null = null;
+      let bestDiscount = -1;
+      for (const v of claimedList) {
+        const calc = calculatePercentDiscount(subtotal, v.discountPercent, v.maxDiscount);
+        if (calc.discountAmount > bestDiscount) {
+          bestDiscount = calc.discountAmount;
+          best = v;
+        }
+      }
+      appliedVoucher = best;
+    }
+  }
+
+  const discountCalc = appliedVoucher
+    ? calculatePercentDiscount(subtotal, appliedVoucher.discountPercent, appliedVoucher.maxDiscount)
+    : { discountAmount: 0, finalTotal: subtotal };
+  const discountAmount = discountCalc.discountAmount;
+  const finalTotal = discountCalc.finalTotal;
+
+  const vSuffix = appliedVoucher ? `_${appliedVoucher.code}` : "";
+  const saldoCukup = user.balance >= finalTotal;
+  const qrisValid = finalTotal >= MIN_QRIS_AMOUNT && finalTotal <= MAX_QRIS_AMOUNT;
 
   const kb = new InlineKeyboard();
-  if (saldoCukup) {
-    kb.text(`💰 Bayar Pakai Saldo (${formatRupiah(subtotal)})`, `pay_saldo_${product.id}_${quantity}`)
+  if (finalTotal === 0) {
+    kb.text("🎁 Klaim Gratis (Rp 0)", `pay_saldo_${product.id}_${quantity}${vSuffix}`)
+      .success()
+      .row();
+  } else if (saldoCukup) {
+    kb.text(`💰 Bayar Pakai Saldo (${formatRupiah(finalTotal)})`, `pay_saldo_${product.id}_${quantity}${vSuffix}`)
       .success()
       .row();
   } else {
@@ -330,10 +391,27 @@ async function showCheckoutPaymentOptions(
   }
 
   if (qrisValid) {
-    kb.text("📱 Bayar QRIS (Langsung)", `pay_qris_${product.id}_${quantity}`).primary().row();
+    kb.text(`📱 Bayar QRIS (${formatRupiah(finalTotal)})`, `pay_qris_${product.id}_${quantity}${vSuffix}`)
+      .primary()
+      .row();
+  }
+
+  if (appliedVoucher) {
+    kb.text("🎟️ Ganti Kode Diskon", `co_vch_${product.id}_${quantity}`)
+      .text("❌ Lepas Voucher", `co_novch_${product.id}_${quantity}`)
+      .row();
+  } else {
+    kb.text("🎟️ Pakai Kode Diskon", `co_vch_${product.id}_${quantity}`).row();
   }
 
   kb.text("🔙 Kembali ke Produk", `detail_${product.id}`);
+
+  const discountBlock =
+    appliedVoucher && discountAmount > 0
+      ? `💰 <b>Subtotal:</b> ${formatRupiah(subtotal)}\n` +
+        `🎟️ <b>Voucher Diskon:</b> <code>${escapeHtml(appliedVoucher.code)}</code> <i>(${escapeHtml(formatDiscountLabel(appliedVoucher.discountPercent, appliedVoucher.maxDiscount))})</i>\n` +
+        `➖ <b>Potongan Diskon:</b> -${formatRupiah(discountAmount)}\n`
+      : "";
 
   const teks =
     "🛒 <b>KONFIRMASI & METODE PEMBAYARAN</b>\n" +
@@ -343,15 +421,16 @@ async function showCheckoutPaymentOptions(
     `💵 <b>Harga Satuan:</b> ${formatRupiah(pricing.unitPrice)}` +
     (pricing.isWholesale ? " 🔥 <i>(Harga Grosir!)</i>" : "") +
     "\n" +
-    (pricing.savedAmount > 0 ? `🎉 <b>Anda Hemat:</b> ${formatRupiah(pricing.savedAmount)}\n` : "") +
-    `🧾 <b>Total Harga:</b> <b>${formatRupiah(subtotal)}</b>\n` +
+    (pricing.savedAmount > 0 ? `🎉 <b>Hemat Grosir:</b> ${formatRupiah(pricing.savedAmount)}\n` : "") +
+    discountBlock +
+    `🧾 <b>Total Bayar:</b> <b>${formatRupiah(finalTotal)}</b>\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `💳 <b>Saldo Anda:</b> <code>${formatRupiah(user.balance)}</code> ` +
     (saldoCukup
       ? "✅ <i>(Cukup untuk bayar instan)</i>"
-      : `⚠️ <i>(Kurang ${formatRupiah(subtotal - user.balance)})</i>`) +
+      : `⚠️ <i>(Kurang ${formatRupiah(finalTotal - user.balance)})</i>`) +
     "\n━━━━━━━━━━━━━━━━━━━━━━\n" +
-    (!qrisValid
+    (!qrisValid && finalTotal > 0
       ? `ℹ️ <i>Pembayaran QRIS langsung mendukung nominal ${formatRupiah(MIN_QRIS_AMOUNT)} – ${formatRupiah(MAX_QRIS_AMOUNT)}. Gunakan saldo untuk nominal ini.</i>\n\n`
       : "") +
     "Pilih metode pembayaran di bawah:";
@@ -527,13 +606,62 @@ bot.callbackQuery(/^checkout_(\d+)_(\d+)$/, async (ctx) => {
   const productId = Number(ctx.match[1]);
   const qty = Number(ctx.match[2]);
   void ctx.answerCallbackQuery().catch(() => {});
+  await clearUserState(ctx.from.id);
   await showCheckoutPaymentOptions(ctx, productId, qty, true);
 });
 
+bot.callbackQuery(/^co_vch_(\d+)_(\d+)$/, async (ctx) => {
+  const productId = Number(ctx.match[1]);
+  const qty = Number(ctx.match[2]);
+  void ctx.answerCallbackQuery().catch(() => {});
+
+  await setUserState(ctx.from.id, "AWAITING_CHECKOUT_VOUCHER", {
+    product_id: productId,
+    quantity: qty,
+  });
+
+  const activeDiscounts = await getUserActiveDiscountVouchers(ctx.from.id);
+  const ownedSection =
+    activeDiscounts.length > 0
+      ? "\n\n🎫 <b>Voucher Diskon di Akun Anda:</b>\n" +
+        activeDiscounts
+          .map(
+            (v) =>
+              `• <code>${escapeHtml(v.code)}</code> — ${escapeHtml(formatDiscountLabel(v.discountPercent, v.maxDiscount))}`
+          )
+          .join("\n")
+      : "";
+
+  const kb = new InlineKeyboard()
+    .text("🔙 Kembali ke Checkout", `checkout_${productId}_${qty}`)
+    .danger();
+
+  const msg =
+    "🎟️ <b>MASUKKAN KODE VOUCHER DISKON</b>\n" +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    "Ketik kode voucher diskon persenan Anda (contoh: <code>DISKON10</code> atau <code>DISKON20</code>):" +
+    ownedSection;
+
+  try {
+    await ctx.editMessageText(msg, { parse_mode: "HTML", reply_markup: kb });
+  } catch {
+    await ctx.reply(msg, { parse_mode: "HTML", reply_markup: kb });
+  }
+});
+
+bot.callbackQuery(/^co_novch_(\d+)_(\d+)$/, async (ctx) => {
+  const productId = Number(ctx.match[1]);
+  const qty = Number(ctx.match[2]);
+  void ctx.answerCallbackQuery({ text: "Voucher dilepas dari pesanan ini." }).catch(() => {});
+  await clearUserState(ctx.from.id);
+  await showCheckoutPaymentOptions(ctx, productId, qty, true, { voucherCode: null });
+});
+
 // ==================== 3. PEMBAYARAN HYBRID: SALDO INSTAN ====================
-bot.callbackQuery(/^pay_saldo_(\d+)_(\d+)$/, async (ctx) => {
+bot.callbackQuery(/^pay_saldo_(\d+)_(\d+)(?:_([A-Z0-9_-]+))?$/, async (ctx) => {
   const productId = Number(ctx.match[1]);
   const quantity = Number(ctx.match[2]);
+  const voucherCode = ctx.match[3] || "";
 
   void ctx.answerCallbackQuery().catch(() => {});
   void ctx.replyWithChatAction("upload_document").catch(() => {});
@@ -546,51 +674,90 @@ bot.callbackQuery(/^pay_saldo_(\d+)_(\d+)$/, async (ctx) => {
   }
 
   const { subtotal } = calculateOrderPricing(product, quantity);
+  let discountAmount = 0;
+  let finalTotal = subtotal;
+  let voucherWasPreclaimed = false;
+
+  if (voucherCode) {
+    const vRes = await useOrReserveDiscountVoucher(voucherCode, ctx.from.id, "USED");
+    if (!vRes.ok) {
+      const kb = new InlineKeyboard().text("🔙 Kembali ke Checkout", `checkout_${product.id}_${quantity}`).primary();
+      await ctx.reply(`❌ <b>Voucher diskon tidak dapat dipakai</b>\n${escapeHtml(vRes.reason)}`, {
+        parse_mode: "HTML",
+        reply_markup: kb,
+      });
+      return;
+    }
+    voucherWasPreclaimed = vRes.wasPreclaimed;
+    const calc = calculatePercentDiscount(subtotal, vRes.discountPercent, vRes.maxDiscount);
+    discountAmount = calc.discountAmount;
+    finalTotal = calc.finalTotal;
+  }
 
   // Atomic balance deduction (mustahil saldo minus walau klik ganda!)
-  const deduction = await deductUserBalance(ctx.from.id, subtotal);
-  if (!deduction.success) {
-    const kb = new InlineKeyboard().text("💰 Topup Saldo Sekarang", "menu_topup").primary();
-    await ctx.reply(
-      `⚠️ <b>Saldo tidak mencukupi!</b>\n` +
-        `Total belanja: <b>${formatRupiah(subtotal)}</b>\n` +
-        `Saldo Anda: <b>${formatRupiah(deduction.newBalance)}</b>`,
-      { parse_mode: "HTML", reply_markup: kb }
-    );
-    return;
+  if (finalTotal > 0) {
+    const deduction = await deductUserBalance(ctx.from.id, finalTotal);
+    if (!deduction.success) {
+      if (voucherCode) {
+        await releaseDiscountVoucher(voucherCode, ctx.from.id, !voucherWasPreclaimed);
+      }
+      const kb = new InlineKeyboard().text("💰 Topup Saldo Sekarang", "menu_topup").primary();
+      await ctx.reply(
+        `⚠️ <b>Saldo tidak mencukupi!</b>\n` +
+          `Total belanja: <b>${formatRupiah(finalTotal)}</b>\n` +
+          `Saldo Anda: <b>${formatRupiah(deduction.newBalance)}</b>`,
+        { parse_mode: "HTML", reply_markup: kb }
+      );
+      return;
+    }
   }
 
   const invoice = `SALDO-${ctx.from.id}-${Date.now().toString().slice(-6)}`;
+  const trxPayload: Record<string, any> = {
+    user_id: ctx.from.id,
+    user_name: ctx.from.first_name || "User",
+    username: ctx.from.username || null,
+    product_id: product.id,
+    quantity,
+    amount: finalTotal,
+    total_amount: finalTotal,
+    payment_method: "SALDO",
+    invoice,
+    status: "SELESAI",
+    paid_at: new Date().toISOString(),
+  };
+  if (voucherCode) {
+    trxPayload.voucher_code = voucherCode;
+    trxPayload.discount_amount = discountAmount;
+  }
+
   const { data: newTrx, error } = await supabase
     .from("transactions")
-    .insert({
-      user_id: ctx.from.id,
-      user_name: ctx.from.first_name || "User",
-      username: ctx.from.username || null,
-      product_id: product.id,
-      quantity,
-      amount: subtotal,
-      total_amount: subtotal,
-      payment_method: "SALDO",
-      invoice,
-      status: "SELESAI",
-      paid_at: new Date().toISOString(),
-    })
+    .insert(trxPayload)
     .select("*, products(*)")
     .single();
 
   if (error || !newTrx) {
     console.error("Insert trx saldo error:", error);
+    if (voucherCode) {
+      await releaseDiscountVoucher(voucherCode, ctx.from.id, !voucherWasPreclaimed);
+    }
     // Kembalikan saldo jika gagal mencatat transaksi
-    await supabase.rpc("admin_add_user_balance", {
-      p_user_id: ctx.from.id,
-      p_amount: subtotal,
-      p_source: "AUTO_REFUND",
-      p_note: "Gagal mencatat transaksi saldo",
-      p_invoice: `REFUND-ERR-${Date.now()}`,
-    });
+    if (finalTotal > 0) {
+      await supabase.rpc("admin_add_user_balance", {
+        p_user_id: ctx.from.id,
+        p_amount: finalTotal,
+        p_source: "AUTO_REFUND",
+        p_note: "Gagal mencatat transaksi saldo",
+        p_invoice: `REFUND-ERR-${Date.now()}`,
+      });
+    }
     await ctx.reply("❌ Terjadi kesalahan sistem. Saldo Anda telah dikembalikan otomatis.");
     return;
+  }
+
+  if (voucherCode) {
+    await linkDiscountVoucherToTransaction(voucherCode, ctx.from.id, Number(newTrx.id));
   }
 
   await ctx.deleteMessage().catch(() => {});
@@ -598,9 +765,10 @@ bot.callbackQuery(/^pay_saldo_(\d+)_(\d+)$/, async (ctx) => {
 });
 
 // ==================== 4. PEMBAYARAN HYBRID: QRIS LANGSUNG ====================
-bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
+bot.callbackQuery(/^pay_qris_(\d+)_(\d+)(?:_([A-Z0-9_-]+))?$/, async (ctx) => {
   const productId = Number(ctx.match[1]);
   const quantity = Number(ctx.match[2]);
+  const voucherCode = ctx.match[3] || "";
 
   void ctx.answerCallbackQuery().catch(() => {});
   void ctx.replyWithChatAction("upload_photo").catch(() => {});
@@ -615,7 +783,30 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
   }
 
   const { subtotal } = calculateOrderPricing(product, quantity);
-  if (subtotal < MIN_QRIS_AMOUNT || subtotal > MAX_QRIS_AMOUNT) {
+  let discountAmount = 0;
+  let finalTotal = subtotal;
+  let voucherWasPreclaimed = false;
+
+  if (voucherCode) {
+    const vRes = await useOrReserveDiscountVoucher(voucherCode, ctx.from.id, "RESERVED");
+    if (!vRes.ok) {
+      const kb = new InlineKeyboard().text("🔙 Kembali ke Checkout", `checkout_${product.id}_${quantity}`).primary();
+      await ctx.reply(`❌ <b>Voucher diskon tidak dapat dipakai</b>\n${escapeHtml(vRes.reason)}`, {
+        parse_mode: "HTML",
+        reply_markup: kb,
+      });
+      return;
+    }
+    voucherWasPreclaimed = vRes.wasPreclaimed;
+    const calc = calculatePercentDiscount(subtotal, vRes.discountPercent, vRes.maxDiscount);
+    discountAmount = calc.discountAmount;
+    finalTotal = calc.finalTotal;
+  }
+
+  if (finalTotal < MIN_QRIS_AMOUNT || finalTotal > MAX_QRIS_AMOUNT) {
+    if (voucherCode) {
+      await releaseDiscountVoucher(voucherCode, ctx.from.id, !voucherWasPreclaimed);
+    }
     const kb = new InlineKeyboard().text("💰 Topup Saldo", "menu_topup").primary();
     await ctx.reply(
       `⚠️ Pembayaran QRIS langsung hanya untuk nominal <b>${formatRupiah(MIN_QRIS_AMOUNT)}</b> – <b>${formatRupiah(MAX_QRIS_AMOUNT)}</b>. Silakan gunakan pembayaran Saldo.`,
@@ -630,40 +821,56 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
   let payment;
   try {
     payment = await createCashiPayment({
-      amount: subtotal,
+      amount: finalTotal,
       orderId,
       passFeeToBuyer: true,
       feePercent: 0.7,
     });
   } catch (err: any) {
     console.error("createCashiPayment order error:", err);
+    if (voucherCode) {
+      await releaseDiscountVoucher(voucherCode, ctx.from.id, !voucherWasPreclaimed);
+    }
     await ctx.reply("❌ Gagal membuat tagihan QRIS. Silakan coba lagi atau bayar pakai Saldo.");
     return;
   }
 
+  const trxPayload: Record<string, any> = {
+    user_id: ctx.from.id,
+    user_name: ctx.from.first_name || "User",
+    username: ctx.from.username || null,
+    product_id: product.id,
+    quantity,
+    amount: payment.baseAmount,
+    total_amount: payment.totalAmount,
+    payment_method: "QRIS",
+    payment_id: payment.orderId,
+    invoice: payment.orderId,
+    expired_at: payment.expiredAt,
+    status: "MENUNGGU_PEMBAYARAN",
+  };
+  if (voucherCode) {
+    trxPayload.voucher_code = voucherCode;
+    trxPayload.discount_amount = discountAmount;
+  }
+
   const { data: newTrx, error } = await supabase
     .from("transactions")
-    .insert({
-      user_id: ctx.from.id,
-      user_name: ctx.from.first_name || "User",
-      username: ctx.from.username || null,
-      product_id: product.id,
-      quantity,
-      amount: payment.baseAmount,
-      total_amount: payment.totalAmount,
-      payment_method: "QRIS",
-      payment_id: payment.orderId,
-      invoice: payment.orderId,
-      expired_at: payment.expiredAt,
-      status: "MENUNGGU_PEMBAYARAN",
-    })
+    .insert(trxPayload)
     .select("*")
     .single();
 
   if (error || !newTrx) {
     console.error("Insert trx QRIS error:", error);
+    if (voucherCode) {
+      await releaseDiscountVoucher(voucherCode, ctx.from.id, !voucherWasPreclaimed);
+    }
     await ctx.reply("❌ Gagal membuat transaksi. Silakan coba kembali.");
     return;
+  }
+
+  if (voucherCode) {
+    await linkDiscountVoucherToTransaction(voucherCode, ctx.from.id, Number(newTrx.id));
   }
 
   const invoiceKeyboard = new InlineKeyboard()
@@ -672,12 +879,18 @@ bot.callbackQuery(/^pay_qris_(\d+)_(\d+)$/, async (ctx) => {
     .row()
     .text("💬 Bantuan Admin", "menu_admin");
 
+  const discountLine =
+    voucherCode && discountAmount > 0
+      ? `🎟️ <b>Voucher Diskon:</b> <code>${escapeHtml(voucherCode)}</code> (-${formatRupiah(discountAmount)})\n`
+      : "";
+
   const teksInvoice =
     `🧾 <b>INVOICE PEMBAYARAN #TRX-${newTrx.id}</b>\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     `🆔 <b>Kode:</b> <code>${escapeHtml(payment.orderId)}</code>\n` +
     `📦 <b>Produk:</b> ${escapeHtml(product.name)}\n` +
     `🔢 <b>Jumlah:</b> ${quantity} item\n` +
+    discountLine +
     `💰 <b>Subtotal:</b> ${formatRupiah(payment.baseAmount)}\n` +
     `🏷️ <b>Biaya Layanan:</b> ${formatRupiah(payment.feeAndUnique)}\n` +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -758,6 +971,7 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
         await ctx.reply("✅ Pesanan ini sudah diproses dan dikirimkan.");
         return;
       }
+      await finalizeDiscountVoucherByTrx(Number(trx.id));
       await fulfillPaidOrder(bot, trx, { autoRefundOnOutOfStock: true });
       return;
     }
@@ -769,6 +983,7 @@ bot.callbackQuery(/^cek_bayar_(\d+)$/, async (ctx) => {
         .update({ status: "EXPIRED" })
         .eq("id", trx.id)
         .eq("status", "MENUNGGU_PEMBAYARAN");
+      await releaseDiscountVoucherByTrx(Number(trx.id));
       await ctx.deleteMessage().catch(() => {});
       const kb = new InlineKeyboard().text("🛍️ Buka Katalog", "menu_katalog").primary();
       await ctx.reply(
@@ -835,6 +1050,7 @@ bot.callbackQuery(/^batal_(\d+)$/, async (ctx) => {
           await ctx.deleteMessage();
         } catch {}
         if (claimed) {
+          await finalizeDiscountVoucherByTrx(Number(trx.id));
           await fulfillPaidOrder(bot, trx, { autoRefundOnOutOfStock: true });
         }
         return;
@@ -847,6 +1063,7 @@ bot.callbackQuery(/^batal_(\d+)$/, async (ctx) => {
     .update({ status: "BATAL" })
     .eq("id", trxId)
     .eq("status", "MENUNGGU_PEMBAYARAN");
+  await releaseDiscountVoucherByTrx(trxId);
 
   try {
     await ctx.deleteMessage();
@@ -968,6 +1185,27 @@ bot.on("message:text", async (ctx) => {
 
   if (userState.state === "AWAITING_VOUCHER_CODE" || userState.state === "ADM_CREATE_VOUCHER") {
     await handleVoucherStateInput(ctx, userState);
+    return;
+  }
+
+  if (userState.state === "AWAITING_CHECKOUT_VOUCHER") {
+    const productId = Number(userState.payload?.product_id);
+    const quantity = Math.max(1, Number(userState.payload?.quantity || 1));
+    const check = await previewDiscountVoucherForUser(text, ctx.from.id);
+    if (!check.ok || !check.voucher) {
+      const kb = new InlineKeyboard()
+        .text("🔙 Kembali ke Checkout", `checkout_${productId}_${quantity}`)
+        .danger();
+      await ctx.reply(
+        `❌ <b>Kode Diskon Tidak Berlaku</b>\n${escapeHtml(check.reason)}\n\nKetik kode lain atau kembali ke checkout:`,
+        { parse_mode: "HTML", reply_markup: kb }
+      );
+      return;
+    }
+    await clearUserState(ctx.from.id);
+    await showCheckoutPaymentOptions(ctx, productId, quantity, false, {
+      voucherCode: check.voucher.code,
+    });
     return;
   }
 

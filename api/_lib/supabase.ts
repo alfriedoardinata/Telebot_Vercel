@@ -445,6 +445,216 @@ export async function claimTransactionPaid(trxId: number): Promise<boolean> {
   return Boolean(updated);
 }
 
+export type VoucherType = "BALANCE" | "DISCOUNT_PERCENT";
+
+export interface DiscountVoucherSummary {
+  code: string;
+  discountPercent: number;
+  maxDiscount: number | null;
+  expiresAt: string | null;
+  isClaimed: boolean;
+}
+
+export interface DiscountCalculation {
+  discountAmount: number;
+  finalTotal: number;
+}
+
+export function calculatePercentDiscount(
+  subtotal: number,
+  discountPercent: number,
+  maxDiscount: number | null
+): DiscountCalculation {
+  const cleanSubtotal = Math.max(0, Math.round(subtotal));
+  const pct = Math.min(100, Math.max(0, Math.round(discountPercent)));
+  if (cleanSubtotal <= 0 || pct <= 0) {
+    return { discountAmount: 0, finalTotal: cleanSubtotal };
+  }
+  let discount = Math.round((cleanSubtotal * pct) / 100);
+  if (maxDiscount != null && maxDiscount > 0) {
+    discount = Math.min(discount, Math.round(maxDiscount));
+  }
+  discount = Math.min(cleanSubtotal, Math.max(0, discount));
+  return {
+    discountAmount: discount,
+    finalTotal: Math.max(0, cleanSubtotal - discount),
+  };
+}
+
+async function releaseStaleReservedClaimIfNeeded(claim: any): Promise<string> {
+  const currentStatus = String(claim?.status || "USED");
+  if (currentStatus !== "RESERVED" || !claim?.transaction_id) {
+    return currentStatus;
+  }
+
+  const { data: trx } = await supabase
+    .from("transactions")
+    .select("status, expired_at")
+    .eq("id", claim.transaction_id)
+    .maybeSingle();
+
+  const isStale =
+    !trx ||
+    trx.status === "BATAL" ||
+    trx.status === "EXPIRED" ||
+    trx.status === "DITOLAK" ||
+    (trx.status === "MENUNGGU_PEMBAYARAN" &&
+      trx.expired_at &&
+      new Date(trx.expired_at).getTime() < Date.now());
+
+  if (isStale) {
+    await supabase
+      .from("voucher_claims")
+      .update({ status: "CLAIMED", transaction_id: null, used_at: null })
+      .eq("id", claim.id);
+    return "CLAIMED";
+  }
+
+  return "RESERVED";
+}
+
+export async function claimVoucher(
+  code: string,
+  userId: number
+): Promise<{
+  ok: boolean;
+  reason: string;
+  voucherType: VoucherType;
+  reward: number;
+  maxDiscount: number | null;
+  expiresAt: string | null;
+  newBalance: number;
+}> {
+  const cleanCode = code.trim().toUpperCase();
+  const { data, error } = await supabase.rpc("claim_voucher_v2", {
+    p_code: cleanCode,
+    p_user_id: userId,
+  });
+
+  if (!error) {
+    const row = Array.isArray(data) ? data[0] : data;
+    const voucherType: VoucherType =
+      row?.voucher_type === "DISCOUNT_PERCENT" ? "DISCOUNT_PERCENT" : "BALANCE";
+    const maxDiscRaw = Number(row?.max_discount || 0);
+    let expiresAt: string | null = null;
+    if (row?.ok && voucherType === "DISCOUNT_PERCENT") {
+      const { data: vMeta } = await supabase
+        .from("vouchers")
+        .select("expires_at")
+        .eq("code", cleanCode)
+        .maybeSingle();
+      expiresAt = vMeta?.expires_at ? String(vMeta.expires_at) : null;
+    }
+    return {
+      ok: Boolean(row?.ok),
+      reason: String(row?.reason || ""),
+      voucherType,
+      reward: Number(row?.reward || 0),
+      maxDiscount: maxDiscRaw > 0 ? maxDiscRaw : null,
+      expiresAt,
+      newBalance: Number(row?.new_balance || 0),
+    };
+  }
+
+  console.error("RPC claim_voucher_v2 fallback:", error.message);
+
+  // Fallback jika RPC v3 belum dijalankan / belum ter-cache
+  const { data: v, error: vErr } = await supabase
+    .from("vouchers")
+    .select("*")
+    .eq("code", cleanCode)
+    .maybeSingle();
+
+  if (vErr) {
+    throw new Error(`Tabel vouchers belum siap: ${vErr.message}`);
+  }
+  const voucherType: VoucherType =
+    v?.voucher_type === "DISCOUNT_PERCENT" ? "DISCOUNT_PERCENT" : "BALANCE";
+  const maxDiscount = v?.max_discount && Number(v.max_discount) > 0 ? Number(v.max_discount) : null;
+  const expiresAt = v?.expires_at ? String(v.expires_at) : null;
+
+  if (!v || !v.is_active) {
+    return {
+      ok: false,
+      reason: "Kode voucher tidak ditemukan atau sudah tidak aktif.",
+      voucherType,
+      reward: 0,
+      maxDiscount: null,
+      expiresAt: null,
+      newBalance: 0,
+    };
+  }
+  if (v.expires_at && new Date(v.expires_at).getTime() < Date.now()) {
+    return {
+      ok: false,
+      reason: "Kode voucher sudah kadaluarsa.",
+      voucherType,
+      reward: 0,
+      maxDiscount: null,
+      expiresAt,
+      newBalance: 0,
+    };
+  }
+  if (Number(v.used_count) >= Number(v.max_uses)) {
+    return {
+      ok: false,
+      reason: "Kuota voucher sudah habis.",
+      voucherType,
+      reward: 0,
+      maxDiscount: null,
+      expiresAt,
+      newBalance: 0,
+    };
+  }
+
+  if (voucherType === "DISCOUNT_PERCENT") {
+    const { error: claimErr } = await supabase.from("voucher_claims").insert({
+      voucher_code: cleanCode,
+      user_id: userId,
+      status: "CLAIMED",
+    });
+    if (claimErr) {
+      return {
+        ok: false,
+        reason: "Anda sudah pernah mengklaim kode voucher ini.",
+        voucherType,
+        reward: 0,
+        maxDiscount,
+        expiresAt,
+        newBalance: 0,
+      };
+    }
+
+    await supabase
+      .from("vouchers")
+      .update({ used_count: Number(v.used_count) + 1 })
+      .eq("code", cleanCode);
+
+    const bal = await getUserBalance(userId);
+    return {
+      ok: true,
+      reason: "OK",
+      voucherType,
+      reward: Number(v.reward_amount),
+      maxDiscount,
+      expiresAt,
+      newBalance: bal,
+    };
+  }
+
+  // Fallback voucher BALANCE via RPC lama atau manual
+  const legacyRes = await claimVoucherAndCredit(cleanCode, userId);
+  return {
+    ok: legacyRes.ok,
+    reason: legacyRes.reason,
+    voucherType: "BALANCE",
+    reward: legacyRes.reward,
+    maxDiscount: null,
+    expiresAt,
+    newBalance: legacyRes.newBalance,
+  };
+}
+
 export async function claimVoucherAndCredit(
   code: string,
   userId: number
@@ -467,7 +677,6 @@ export async function claimVoucherAndCredit(
 
   console.error("RPC claim_voucher_and_credit fallback:", error.message);
 
-  // Fallback jika RPC belum ter-cache
   const { data: v, error: vErr } = await supabase
     .from("vouchers")
     .select("*")
@@ -510,4 +719,307 @@ export async function claimVoucherAndCredit(
   );
 
   return { ok: true, reason: "OK", reward, newBalance };
+}
+
+export async function getUserActiveDiscountVouchers(
+  userId: number
+): Promise<DiscountVoucherSummary[]> {
+  const { data: claims, error: claimsErr } = await supabase
+    .from("voucher_claims")
+    .select("id, voucher_code, status, transaction_id, claimed_at")
+    .eq("user_id", userId)
+    .in("status", ["CLAIMED", "RESERVED"])
+    .order("claimed_at", { ascending: false });
+
+  if (claimsErr || !claims || claims.length === 0) {
+    return [];
+  }
+
+  const activeCodes: string[] = [];
+  for (const c of claims) {
+    const effectiveStatus = await releaseStaleReservedClaimIfNeeded(c);
+    if (effectiveStatus === "CLAIMED") {
+      activeCodes.push(String(c.voucher_code));
+    }
+  }
+
+  if (activeCodes.length === 0) return [];
+
+  const { data: vouchers, error: vErr } = await supabase
+    .from("vouchers")
+    .select("*")
+    .in("code", activeCodes)
+    .eq("is_active", true);
+
+  if (vErr || !vouchers) return [];
+
+  const nowMs = Date.now();
+  const byCode = new Map<string, any>();
+  for (const v of vouchers) {
+    if (v.voucher_type !== "DISCOUNT_PERCENT") continue;
+    if (v.expires_at && new Date(v.expires_at).getTime() < nowMs) continue;
+    byCode.set(String(v.code), v);
+  }
+
+  const result: DiscountVoucherSummary[] = [];
+  for (const code of activeCodes) {
+    const v = byCode.get(code);
+    if (!v) continue;
+    const maxDisc = v.max_discount != null && Number(v.max_discount) > 0 ? Number(v.max_discount) : null;
+    result.push({
+      code: String(v.code),
+      discountPercent: Number(v.reward_amount),
+      maxDiscount: maxDisc,
+      expiresAt: v.expires_at ? String(v.expires_at) : null,
+      isClaimed: true,
+    });
+  }
+  return result;
+}
+
+export async function previewDiscountVoucherForUser(
+  code: string,
+  userId: number
+): Promise<{ ok: boolean; reason: string; voucher?: DiscountVoucherSummary }> {
+  const cleanCode = code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+  if (!cleanCode || cleanCode.length < 2) {
+    return { ok: false, reason: "Kode voucher tidak valid." };
+  }
+
+  const { data: v, error: vErr } = await supabase
+    .from("vouchers")
+    .select("*")
+    .eq("code", cleanCode)
+    .maybeSingle();
+
+  if (vErr) {
+    return { ok: false, reason: `Gagal memeriksa voucher: ${vErr.message}` };
+  }
+  if (!v || !v.is_active) {
+    return { ok: false, reason: "Kode voucher tidak ditemukan atau sudah tidak aktif." };
+  }
+  if (v.voucher_type !== "DISCOUNT_PERCENT") {
+    return {
+      ok: false,
+      reason: `Kode "${cleanCode}" adalah voucher Bonus Saldo, bukan diskon belanja. Klaim lewat /voucher ${cleanCode} agar masuk ke saldo Anda.`,
+    };
+  }
+  if (v.expires_at && new Date(v.expires_at).getTime() < Date.now()) {
+    return { ok: false, reason: "Kode voucher diskon sudah kadaluarsa." };
+  }
+
+  const { data: claim } = await supabase
+    .from("voucher_claims")
+    .select("id, status, transaction_id")
+    .eq("voucher_code", cleanCode)
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  let isClaimed = false;
+  if (claim) {
+    const status = await releaseStaleReservedClaimIfNeeded(claim);
+    if (status === "USED") {
+      return { ok: false, reason: "Anda sudah pernah menggunakan kode diskon ini." };
+    }
+    if (status === "RESERVED") {
+      return {
+        ok: false,
+        reason: "Kode diskon ini sedang dipakai pada transaksi QRIS yang masih menunggu pembayaran.",
+      };
+    }
+    isClaimed = status === "CLAIMED";
+  } else if (Number(v.used_count) >= Number(v.max_uses)) {
+    return { ok: false, reason: "Kuota kode voucher diskon sudah habis." };
+  }
+
+  const maxDisc = v.max_discount != null && Number(v.max_discount) > 0 ? Number(v.max_discount) : null;
+  return {
+    ok: true,
+    reason: "OK",
+    voucher: {
+      code: String(v.code),
+      discountPercent: Number(v.reward_amount),
+      maxDiscount: maxDisc,
+      expiresAt: v.expires_at ? String(v.expires_at) : null,
+      isClaimed,
+    },
+  };
+}
+
+export async function useOrReserveDiscountVoucher(
+  code: string,
+  userId: number,
+  mode: "USED" | "RESERVED"
+): Promise<{
+  ok: boolean;
+  reason: string;
+  discountPercent: number;
+  maxDiscount: number | null;
+  wasPreclaimed: boolean;
+}> {
+  const cleanCode = code.trim().toUpperCase();
+  const { data, error } = await supabase.rpc("use_or_reserve_discount_voucher", {
+    p_code: cleanCode,
+    p_user_id: userId,
+    p_mode: mode,
+  });
+
+  if (!error) {
+    const row = Array.isArray(data) ? data[0] : data;
+    const maxDisc = Number(row?.max_discount || 0);
+    return {
+      ok: Boolean(row?.ok),
+      reason: String(row?.reason || ""),
+      discountPercent: Number(row?.discount_percent || 0),
+      maxDiscount: maxDisc > 0 ? maxDisc : null,
+      wasPreclaimed: Boolean(row?.was_preclaimed),
+    };
+  }
+
+  console.error("RPC use_or_reserve_discount_voucher fallback:", error.message);
+
+  const preview = await previewDiscountVoucherForUser(cleanCode, userId);
+  if (!preview.ok || !preview.voucher) {
+    return {
+      ok: false,
+      reason: preview.reason,
+      discountPercent: 0,
+      maxDiscount: null,
+      wasPreclaimed: false,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  if (preview.voucher.isClaimed) {
+    await supabase
+      .from("voucher_claims")
+      .update({
+        status: mode,
+        used_at: mode === "USED" ? nowIso : null,
+        transaction_id: null,
+      })
+      .eq("voucher_code", cleanCode)
+      .eq("user_id", userId);
+    return {
+      ok: true,
+      reason: "OK",
+      discountPercent: preview.voucher.discountPercent,
+      maxDiscount: preview.voucher.maxDiscount,
+      wasPreclaimed: true,
+    };
+  }
+
+  const { error: insErr } = await supabase.from("voucher_claims").insert({
+    voucher_code: cleanCode,
+    user_id: userId,
+    status: mode,
+    used_at: mode === "USED" ? nowIso : null,
+  });
+  if (insErr) {
+    return {
+      ok: false,
+      reason: "Kode voucher diskon sudah digunakan atau diklaim sebelumnya.",
+      discountPercent: 0,
+      maxDiscount: null,
+      wasPreclaimed: false,
+    };
+  }
+
+  const { data: freshV } = await supabase
+    .from("vouchers")
+    .select("used_count")
+    .eq("code", cleanCode)
+    .maybeSingle();
+  await supabase
+    .from("vouchers")
+    .update({ used_count: Number(freshV?.used_count || 0) + 1 })
+    .eq("code", cleanCode);
+
+  return {
+    ok: true,
+    reason: "OK",
+    discountPercent: preview.voucher.discountPercent,
+    maxDiscount: preview.voucher.maxDiscount,
+    wasPreclaimed: false,
+  };
+}
+
+export async function linkDiscountVoucherToTransaction(
+  code: string,
+  userId: number,
+  trxId: number
+): Promise<void> {
+  const cleanCode = code.trim().toUpperCase();
+  await supabase
+    .from("voucher_claims")
+    .update({ transaction_id: trxId })
+    .eq("voucher_code", cleanCode)
+    .eq("user_id", userId);
+}
+
+export async function releaseDiscountVoucher(
+  code: string,
+  userId: number,
+  rollbackNewClaim = false
+): Promise<void> {
+  const cleanCode = code.trim().toUpperCase();
+  const { error } = await supabase.rpc("release_discount_voucher", {
+    p_code: cleanCode,
+    p_user_id: userId,
+    p_rollback_new_claim: rollbackNewClaim,
+  });
+  if (!error) return;
+
+  console.error("RPC release_discount_voucher fallback:", error.message);
+  if (rollbackNewClaim) {
+    const { data: deleted } = await supabase
+      .from("voucher_claims")
+      .delete()
+      .eq("voucher_code", cleanCode)
+      .eq("user_id", userId)
+      .in("status", ["RESERVED", "USED"])
+      .select("id");
+    if (deleted && deleted.length > 0) {
+      const { data: v } = await supabase
+        .from("vouchers")
+        .select("used_count")
+        .eq("code", cleanCode)
+        .maybeSingle();
+      await supabase
+        .from("vouchers")
+        .update({ used_count: Math.max(0, Number(v?.used_count || 0) - 1) })
+        .eq("code", cleanCode);
+    }
+  } else {
+    await supabase
+      .from("voucher_claims")
+      .update({ status: "CLAIMED", used_at: null, transaction_id: null })
+      .eq("voucher_code", cleanCode)
+      .eq("user_id", userId)
+      .in("status", ["RESERVED", "USED"]);
+  }
+}
+
+export async function finalizeDiscountVoucherByTrx(trxId: number): Promise<void> {
+  const { error } = await supabase.rpc("finalize_discount_voucher_by_trx", {
+    p_trx_id: trxId,
+  });
+  if (!error) return;
+  await supabase
+    .from("voucher_claims")
+    .update({ status: "USED", used_at: new Date().toISOString() })
+    .eq("transaction_id", trxId)
+    .eq("status", "RESERVED");
+}
+
+export async function releaseDiscountVoucherByTrx(trxId: number): Promise<void> {
+  const { error } = await supabase.rpc("release_discount_voucher_by_trx", {
+    p_trx_id: trxId,
+  });
+  if (!error) return;
+  await supabase
+    .from("voucher_claims")
+    .update({ status: "CLAIMED", used_at: null, transaction_id: null })
+    .eq("transaction_id", trxId)
+    .eq("status", "RESERVED");
 }

@@ -1,6 +1,13 @@
 import { Bot, InlineKeyboard, InputFile } from "grammy";
 import { ADMIN_ID, escapeHtml, formatRupiah } from "./config.js";
-import { adminAddUserBalance, supabase, syncProductStock } from "./supabase.js";
+import {
+  adminAddUserBalance,
+  getUserBalance,
+  releaseDiscountVoucher,
+  releaseDiscountVoucherByTrx,
+  supabase,
+  syncProductStock,
+} from "./supabase.js";
 
 export interface FulfillmentResult {
   delivered: boolean;
@@ -29,16 +36,30 @@ export async function fulfillPaidOrder(
         ? "QRIS DANA"
         : "QRIS";
 
+  const voucherDiscountLine =
+    trx.voucher_code && Number(trx.discount_amount || 0) > 0
+      ? `🎟️ <b>Voucher Diskon:</b> <code>${escapeHtml(String(trx.voucher_code))}</code> (-${formatRupiah(Number(trx.discount_amount))})\n`
+      : "";
+
   const handleAutoRefund = async (reason: string): Promise<FulfillmentResult> => {
     const refundAmount = Number(trx.amount || 0);
     const invoice = `REFUND-TRX-${trx.id}-${Date.now()}`;
-    const newBalance = await adminAddUserBalance(
-      Number(trx.user_id),
-      refundAmount,
-      "AUTO_REFUND",
-      `Auto-refund #TRX-${trx.id} (${product?.name || "Produk"}): ${reason}`,
-      invoice
-    );
+    const newBalance =
+      refundAmount > 0
+        ? await adminAddUserBalance(
+            Number(trx.user_id),
+            refundAmount,
+            "AUTO_REFUND",
+            `Auto-refund #TRX-${trx.id} (${product?.name || "Produk"}): ${reason}`,
+            invoice
+          )
+        : await getUserBalance(Number(trx.user_id));
+
+    if (trx.voucher_code) {
+      await releaseDiscountVoucher(String(trx.voucher_code), Number(trx.user_id), false);
+    } else {
+      await releaseDiscountVoucherByTrx(Number(trx.id));
+    }
 
     await supabase.from("transactions").update({ status: "REFUND_SALDO" }).eq("id", trx.id);
 
@@ -47,14 +68,21 @@ export async function fulfillPaidOrder(
       .row()
       .text("🎫 Buat Tiket Bantuan", "support_new");
 
+    const voucherRestoreText = trx.voucher_code
+      ? `\n🎟️ Voucher diskon <code>${escapeHtml(String(trx.voucher_code))}</code> juga telah dikembalikan ke akun Anda.`
+      : "";
+
     try {
       await bot.api.sendMessage(
         trx.user_id,
         "⚠️ <b>STOK PRODUK BARU SAJA HABIS — DANA OTOMATIS DIKEMBALIKAN</b>\n" +
           "━━━━━━━━━━━━━━━━━━━━━━\n" +
           `Pembayaran untuk <b>#TRX-${trx.id}</b> (${escapeHtml(product?.name || "Produk")} × ${quantity}) telah diterima, namun stok sedang tidak mencukupi.\n\n` +
-          `✅ Dana sebesar <b>${formatRupiah(refundAmount)}</b> telah <b>otomatis dikembalikan ke Saldo Bot Anda</b>.\n` +
-          `💰 <b>Saldo Anda Sekarang:</b> <code>${formatRupiah(newBalance)}</code>`,
+          (refundAmount > 0
+            ? `✅ Dana sebesar <b>${formatRupiah(refundAmount)}</b> telah <b>otomatis dikembalikan ke Saldo Bot Anda</b>.\n`
+            : "") +
+          `💰 <b>Saldo Anda Sekarang:</b> <code>${formatRupiah(newBalance)}</code>` +
+          voucherRestoreText,
         { parse_mode: "HTML", reply_markup: kb }
       );
     } catch {}
@@ -144,6 +172,7 @@ export async function fulfillPaidOrder(
       "━━━━━━━━━━━━━━━━━━━━━━\n" +
       `🆔 <b>Invoice:</b> #TRX-${trx.id}\n` +
       `📦 <b>Produk:</b> ${escapeHtml(product.name)} (${claimedItems.length} item)\n` +
+      voucherDiscountLine +
       `💳 <b>Metode:</b> ${paymentLabel}\n` +
       `💵 <b>Total:</b> ${formatRupiah(Number(trx.total_amount || trx.amount))}\n` +
       "━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -169,6 +198,7 @@ export async function fulfillPaidOrder(
           `🆔 <b>ID:</b> #TRX-${trx.id}\n` +
           `👤 <b>Pembeli:</b> ${escapeHtml(trx.user_name || "User")} (@${trx.username || "-"} | <code>${trx.user_id}</code>)\n` +
           `📦 <b>Produk:</b> ${escapeHtml(product.name)} × ${claimedItems.length}\n` +
+          voucherDiscountLine +
           `💵 <b>Nominal:</b> ${formatRupiah(Number(trx.amount))}\n` +
           `📊 <b>Sisa Stok:</b> ${remainingStock} item`,
         { parse_mode: "HTML" }
@@ -218,6 +248,7 @@ export async function fulfillPaidOrder(
       "━━━━━━━━━━━━━━━━━━━━━━\n" +
       `🆔 <b>Invoice:</b> #TRX-${trx.id}\n` +
       `📦 <b>Produk:</b> ${escapeHtml(product.name)} (${quantity} item)\n` +
+      voucherDiscountLine +
       `💳 <b>Metode:</b> ${paymentLabel}\n` +
       `💵 <b>Total:</b> ${formatRupiah(Number(trx.total_amount || trx.amount))}\n` +
       "━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -232,6 +263,7 @@ export async function fulfillPaidOrder(
         `🆔 <b>ID:</b> #TRX-${trx.id}\n` +
         `👤 <b>Pembeli:</b> ${escapeHtml(trx.user_name || "User")} (@${trx.username || "-"} | <code>${trx.user_id}</code>)\n` +
         `📦 <b>Produk:</b> ${escapeHtml(product.name)} × ${quantity}\n` +
+        voucherDiscountLine +
         `💵 <b>Nominal:</b> ${formatRupiah(Number(trx.amount))}\n` +
         `📊 <b>Sisa Stok:</b> ${remainingStock} item\n\n` +
         "⚠️ <i>Produk tipe MANUAL — harap proses klaim pembeli.</i>",

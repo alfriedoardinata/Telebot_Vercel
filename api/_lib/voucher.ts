@@ -1,20 +1,35 @@
 import { Bot, Context, InlineKeyboard } from "grammy";
 import { ADMIN_ID, escapeHtml, formatRupiah, formatWib, isAdmin } from "./config.js";
 import {
-  claimVoucherAndCredit,
+  claimVoucher,
   clearUserState,
   ensureUser,
+  getUserActiveDiscountVouchers,
   setUserState,
   supabase,
   UserState,
+  VoucherType,
 } from "./supabase.js";
+
+export function formatDiscountLabel(percent: number, maxDiscount?: number | null): string {
+  const maxTxt = maxDiscount && maxDiscount > 0 ? ` (Maks. ${formatRupiah(maxDiscount)})` : "";
+  return `Diskon ${percent}%${maxTxt}`;
+}
+
+function formatVoucherBenefit(v: any): string {
+  if (v?.voucher_type === "DISCOUNT_PERCENT") {
+    const maxDisc = v.max_discount != null && Number(v.max_discount) > 0 ? Number(v.max_discount) : null;
+    return `🏷️ ${formatDiscountLabel(Number(v.reward_amount), maxDisc)}`;
+  }
+  return `💰 Bonus Saldo ${formatRupiah(Number(v.reward_amount))}`;
+}
 
 export async function processVoucherClaim(ctx: Context, rawCode: string): Promise<void> {
   if (!ctx.from) return;
   const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
   if (!code || code.length < 2) {
     const kb = new InlineKeyboard().text("❌ Batal", "cancel_state").danger();
-    await ctx.reply("⚠️ Kode voucher tidak valid. Ketik kode promo (contoh: <code>GAJIAN</code>).", {
+    await ctx.reply("⚠️ Kode voucher tidak valid. Ketik kode promo (contoh: <code>DISKON20</code> atau <code>GAJIAN</code>).", {
       parse_mode: "HTML",
       reply_markup: kb,
     });
@@ -25,7 +40,7 @@ export async function processVoucherClaim(ctx: Context, rawCode: string): Promis
 
   let res;
   try {
-    res = await claimVoucherAndCredit(code, ctx.from.id);
+    res = await claimVoucher(code, ctx.from.id);
   } catch (err: any) {
     await clearUserState(ctx.from.id);
     await ctx.reply(
@@ -51,6 +66,32 @@ export async function processVoucherClaim(ctx: Context, rawCode: string): Promis
   const kb = new InlineKeyboard()
     .text("🛍️ Beli Produk Sekarang", "menu_katalog").primary()
     .text("🏠 Menu Utama", "menu_start");
+
+  if (res.voucherType === "DISCOUNT_PERCENT") {
+    const discLabel = formatDiscountLabel(res.reward, res.maxDiscount);
+    await ctx.reply(
+      "🎉 <b>VOUCHER DISKON BERHASIL DIKLAIM!</b>\n" +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        `🎟️ <b>Kode:</b> <code>${escapeHtml(code)}</code>\n` +
+        `🏷️ <b>Potongan:</b> <b>${escapeHtml(discLabel)}</b>\n` +
+        (res.expiresAt ? `⏳ <b>Berlaku Hingga:</b> ${formatWib(res.expiresAt)}\n` : "") +
+        "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        "✅ Voucher tersimpan di akun Anda dan akan <b>otomatis terpasang</b> saat checkout produk!",
+      { parse_mode: "HTML", reply_markup: kb }
+    );
+
+    try {
+      await ctx.api.sendMessage(
+        ADMIN_ID,
+        `🎟️ <b>VOUCHER DISKON DIKLAIM!</b>\n\n` +
+          `👤 <b>User:</b> ${escapeHtml(ctx.from.first_name || "User")} (@${ctx.from.username || "-"} | <code>${ctx.from.id}</code>)\n` +
+          `🏷️ <b>Kode:</b> <code>${escapeHtml(code)}</code>\n` +
+          `🔖 <b>Potongan:</b> ${escapeHtml(discLabel)}`,
+        { parse_mode: "HTML" }
+      );
+    } catch {}
+    return;
+  }
 
   await ctx.reply(
     "🎉 <b>VOUCHER BERHASIL DIKLAIM!</b>\n" +
@@ -102,7 +143,7 @@ export async function showAdminVoucherPanel(ctx: Context, edit = false): Promise
       const full = Number(v.used_count) >= Number(v.max_uses);
       const statusBadge = !v.is_active ? "⛔ Nonaktif" : expired ? "⌛ Expired" : full ? "✅ Habis" : "🟢 Aktif";
       text +=
-        `• <code>${escapeHtml(v.code)}</code> — <b>${formatRupiah(Number(v.reward_amount))}</b>\n` +
+        `• <code>${escapeHtml(v.code)}</code> — <b>${escapeHtml(formatVoucherBenefit(v))}</b>\n` +
         `  Kuota: ${v.used_count}/${v.max_uses} • ${statusBadge}` +
         (v.expires_at ? ` • s/d ${formatWib(v.expires_at)}` : "") +
         "\n\n";
@@ -128,6 +169,21 @@ export async function showAdminVoucherPanel(ctx: Context, edit = false): Promise
   await ctx.reply(text, { parse_mode: "HTML", reply_markup: kb });
 }
 
+const ADMIN_CREATE_VOUCHER_HELP =
+  "➕ <b>BUAT KODE VOUCHER BARU</b>\n" +
+  "━━━━━━━━━━━━━━━━━━━━━━\n" +
+  "Kirim dengan format:\n" +
+  "<code>KODE | NILAI | KUOTA | HARI_AKTIF | MAKS_POTONGAN</code>\n\n" +
+  "1️⃣ <b>Voucher Diskon Persen</b> <i>(pakai tanda %)</i>:\n" +
+  "• <code>DISKON10 | 10% | 50 | 3</code>\n" +
+  "  <i>(Diskon 10%, kuota 50 user, aktif 3 hari, tanpa batas maks)</i>\n" +
+  "• <code>DISKON20 | 20% | 50 | 3 | 10000</code>\n" +
+  "  <i>(Diskon 20%, kuota 50 user, aktif 3 hari, maks potongan Rp 10.000)</i>\n\n" +
+  "2️⃣ <b>Voucher Bonus Saldo</b> <i>(nominal rupiah)</i>:\n" +
+  "• <code>GAJIAN | 2000 | 50 | 3</code>\n" +
+  "  <i>(Bonus saldo Rp 2.000, kuota 50 user, aktif 3 hari)</i>\n\n" +
+  "💡 <i>HARI_AKTIF (isi 0 = tanpa batas waktu) dan MAKS_POTONGAN bersifat opsional.</i>";
+
 export async function handleVoucherStateInput(
   ctx: Context,
   userState: UserState
@@ -144,18 +200,22 @@ export async function handleVoucherStateInput(
     const cancelKb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
     const parts = text.split("|").map((p) => p.trim());
     if (parts.length < 3) {
-      await ctx.reply(
-        "⚠️ Format kurang lengkap.\nGunakan: <code>KODE | NOMINAL | KUOTA | HARI_AKTIF(opsional)</code>\n\n" +
-          "Contoh:\n<code>GAJIAN | 2000 | 50 | 3</code>\n<i>(Bonus Rp 2.000 untuk 50 user pertama, berlaku 3 hari)</i>",
-        { parse_mode: "HTML", reply_markup: cancelKb }
-      );
+      await ctx.reply(`⚠️ Format kurang lengkap.\n\n${ADMIN_CREATE_VOUCHER_HELP}`, {
+        parse_mode: "HTML",
+        reply_markup: cancelKb,
+      });
       return true;
     }
 
     const code = parts[0].toUpperCase().replace(/[^A-Z0-9_-]/g, "");
-    const reward = Number(parts[1].replace(/[^\d]/g, ""));
+    const rawValue = parts[1];
+    const isPercent = rawValue.includes("%");
+    const voucherType: VoucherType = isPercent ? "DISCOUNT_PERCENT" : "BALANCE";
+    const reward = Number(rawValue.replace(/[^\d]/g, ""));
     const maxUses = Number(parts[2].replace(/[^\d]/g, ""));
     const days = parts[3] ? Number(parts[3].replace(/[^\d]/g, "")) : 0;
+    const rawMaxDiscount = parts[4] ? Number(parts[4].replace(/[^\d]/g, "")) : 0;
+    const maxDiscount = isPercent && Number.isSafeInteger(rawMaxDiscount) && rawMaxDiscount > 0 ? rawMaxDiscount : null;
 
     if (!code || code.length < 2 || code.length > 32) {
       await ctx.reply("⚠️ Kode voucher harus 2–32 karakter (huruf/angka tanpa spasi).", {
@@ -163,8 +223,25 @@ export async function handleVoucherStateInput(
       });
       return true;
     }
-    if (!Number.isSafeInteger(reward) || reward <= 0 || !Number.isSafeInteger(maxUses) || maxUses <= 0) {
-      await ctx.reply("⚠️ Nominal bonus dan kuota harus berupa angka > 0.", {
+
+    if (isPercent) {
+      if (!Number.isSafeInteger(reward) || reward < 1 || reward > 100) {
+        await ctx.reply("⚠️ Nilai diskon persen harus antara <b>1%</b> sampai <b>100%</b> (contoh: <code>10%</code> atau <code>20%</code>).", {
+          parse_mode: "HTML",
+          reply_markup: cancelKb,
+        });
+        return true;
+      }
+    } else if (!Number.isSafeInteger(reward) || reward <= 0) {
+      await ctx.reply("⚠️ Nominal bonus saldo harus berupa angka > 0 (atau tambahkan tanda <code>%</code> untuk diskon persen).", {
+        parse_mode: "HTML",
+        reply_markup: cancelKb,
+      });
+      return true;
+    }
+
+    if (!Number.isSafeInteger(maxUses) || maxUses <= 0) {
+      await ctx.reply("⚠️ Kuota harus berupa angka > 0.", {
         reply_markup: cancelKb,
       });
       return true;
@@ -173,21 +250,31 @@ export async function handleVoucherStateInput(
     const expiresAt =
       days > 0 ? new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString() : null;
 
-    const { error } = await supabase.from("vouchers").upsert(
-      {
-        code,
-        reward_amount: reward,
-        max_uses: maxUses,
-        used_count: 0,
-        expires_at: expiresAt,
-        is_active: true,
-      },
-      { onConflict: "code" }
-    );
+    const payload: Record<string, any> = {
+      code,
+      voucher_type: voucherType,
+      reward_amount: reward,
+      max_discount: maxDiscount,
+      max_uses: maxUses,
+      used_count: 0,
+      expires_at: expiresAt,
+      is_active: true,
+    };
+
+    const { error } = await supabase.from("vouchers").upsert(payload, { onConflict: "code" });
 
     if (error) {
+      const msg = error.message || "";
+      if (msg.includes("voucher_type") || msg.includes("max_discount")) {
+        await ctx.reply(
+          "❌ <b>Database Supabase belum di-upgrade ke V3!</b>\n\n" +
+            "Jalankan file <code>supabase_upgrade_v3_discount_voucher.sql</code> 1x di Supabase Dashboard → SQL Editor → Run, lalu ulangi buat voucher.",
+          { parse_mode: "HTML", reply_markup: cancelKb }
+        );
+        return true;
+      }
       await ctx.reply(
-        `❌ Gagal membuat voucher: <code>${escapeHtml(error.message)}</code>`,
+        `❌ Gagal membuat voucher: <code>${escapeHtml(msg)}</code>`,
         { parse_mode: "HTML", reply_markup: cancelKb }
       );
       return true;
@@ -200,11 +287,15 @@ export async function handleVoucherStateInput(
       .text("🎟️ Kelola Voucher", "adm_vouchers")
       .text("⚙️ Panel Admin", "adm_panel");
 
+    const benefitLine = isPercent
+      ? `🏷️ <b>Potongan Diskon:</b> ${escapeHtml(formatDiscountLabel(reward, maxDiscount))}\n`
+      : `💰 <b>Bonus Saldo:</b> ${formatRupiah(reward)}\n`;
+
     await ctx.reply(
       "✅ <b>VOUCHER BERHASIL DIBUAT!</b>\n" +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
         `🎟️ <b>Kode:</b> <code>${escapeHtml(code)}</code>\n` +
-        `💰 <b>Bonus Saldo:</b> ${formatRupiah(reward)}\n` +
+        benefitLine +
         `👥 <b>Kuota:</b> ${maxUses} pengguna\n` +
         `⏳ <b>Berlaku Hingga:</b> ${expiresAt ? formatWib(expiresAt) : "Tanpa batas waktu"}\n` +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -215,6 +306,33 @@ export async function handleVoucherStateInput(
   }
 
   return false;
+}
+
+async function buildVoucherPromptText(userId: number): Promise<string> {
+  const activeDiscounts = await getUserActiveDiscountVouchers(userId);
+  let activeSection = "";
+  if (activeDiscounts.length > 0) {
+    activeSection =
+      "\n\n🎫 <b>Voucher Diskon Aktif di Akun Anda:</b>\n" +
+      activeDiscounts
+        .map(
+          (v) =>
+            `• <code>${escapeHtml(v.code)}</code> — ${escapeHtml(formatDiscountLabel(v.discountPercent, v.maxDiscount))}` +
+            (v.expiresAt ? ` <i>(s/d ${formatWib(v.expiresAt)})</i>` : "")
+        )
+        .join("\n") +
+      "\n<i>(Otomatis terpasang saat checkout produk!)</i>";
+  }
+
+  return (
+    "🎟️ <b>KLAIM KODE VOUCHER / PROMO</b>\n" +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    "Ketik kode voucher yang Anda miliki (contoh: <code>DISKON20</code> atau <code>GAJIAN</code>):\n\n" +
+    "• <b>Voucher Bonus Saldo</b> → saldo langsung masuk.\n" +
+    "• <b>Voucher Diskon (%)</b> → tersimpan di akun & otomatis memotong harga saat checkout.\n\n" +
+    "<i>Shortcut cepat:</i> <code>/voucher KODE</code>" +
+    activeSection
+  );
 }
 
 export function registerVoucherHandlers(bot: Bot): void {
@@ -228,13 +346,8 @@ export function registerVoucherHandlers(bot: Bot): void {
     }
     await setUserState(ctx.from.id, "AWAITING_VOUCHER_CODE");
     const kb = new InlineKeyboard().text("❌ Batal", "cancel_state").danger();
-    await ctx.reply(
-      "🎟️ <b>KLAIM KODE VOUCHER / PROMO</b>\n" +
-        "━━━━━━━━━━━━━━━━━━━━━━\n" +
-        "Ketik kode voucher yang Anda miliki (contoh: <code>GAJIAN</code>):\n\n" +
-        "<i>Shortcut cepat:</i> <code>/voucher KODE</code>",
-      { parse_mode: "HTML", reply_markup: kb }
-    );
+    const msg = await buildVoucherPromptText(ctx.from.id);
+    await ctx.reply(msg, { parse_mode: "HTML", reply_markup: kb });
   });
 
   bot.callbackQuery("menu_voucher", async (ctx) => {
@@ -243,11 +356,7 @@ export function registerVoucherHandlers(bot: Bot): void {
     } catch {}
     await setUserState(ctx.from.id, "AWAITING_VOUCHER_CODE");
     const kb = new InlineKeyboard().text("❌ Batal", "cancel_state").danger();
-    const msg =
-      "🎟️ <b>KLAIM KODE VOUCHER / PROMO</b>\n" +
-      "━━━━━━━━━━━━━━━━━━━━━━\n" +
-      "Silakan ketik kode voucher/promo Anda di bawah ini (contoh: <code>GAJIAN</code>).\n\n" +
-      "<i>Bonus saldo otomatis langsung masuk ke akun Anda!</i>";
+    const msg = await buildVoucherPromptText(ctx.from.id);
     try {
       await ctx.editMessageText(msg, { parse_mode: "HTML", reply_markup: kb });
     } catch {
@@ -271,16 +380,7 @@ export function registerVoucherHandlers(bot: Bot): void {
     } catch {}
     await setUserState(ctx.from.id, "ADM_CREATE_VOUCHER");
     const kb = new InlineKeyboard().text("❌ Batal", "adm_cancel_state").danger();
-    await ctx.editMessageText(
-      "➕ <b>BUAT KODE VOUCHER BARU</b>\n" +
-        "━━━━━━━━━━━━━━━━━━━━━━\n" +
-        "Kirim dengan format:\n" +
-        "<code>KODE | NOMINAL_SALDO | KUOTA | HARI_AKTIF (opsional)</code>\n\n" +
-        "<b>Contoh:</b>\n" +
-        "<code>GAJIAN | 2000 | 50 | 3</code>\n" +
-        "<i>(Kode GAJIAN, bonus Rp 2.000, untuk 50 user pertama, aktif 3 hari)</i>",
-      { parse_mode: "HTML", reply_markup: kb }
-    );
+    await ctx.editMessageText(ADMIN_CREATE_VOUCHER_HELP, { parse_mode: "HTML", reply_markup: kb });
   });
 
   bot.callbackQuery(/^adm_vch_del_([A-Z0-9_-]+)$/, async (ctx) => {
@@ -308,13 +408,25 @@ export function registerVoucherHandlers(bot: Bot): void {
       .select("*", { count: "exact", head: true })
       .gt("user_id", 0);
 
-    const promoText =
-      `🎉 PROMO SPESIAL TOKO TUMBAL!\n\n` +
-      `Klaim kode voucher: ${v.code}\n` +
-      `🎁 Hadiah: Saldo GRATIS ${formatRupiah(Number(v.reward_amount))}\n` +
-      `👥 Kuota terbatas: ${Math.max(0, Number(v.max_uses) - Number(v.used_count))} orang tercepat!\n` +
-      (v.expires_at ? `⏳ Berlaku hingga: ${formatWib(v.expires_at)}\n` : "") +
-      `\nCara klaim: ketik /voucher ${v.code} sekarang juga!`;
+    const remainingQuota = Math.max(0, Number(v.max_uses) - Number(v.used_count));
+    const isDiscount = v.voucher_type === "DISCOUNT_PERCENT";
+    const maxDisc = v.max_discount != null && Number(v.max_discount) > 0 ? Number(v.max_discount) : null;
+
+    const promoText = isDiscount
+      ? `🎉 PROMO DISKON SPESIAL TOKO TUMBAL!\n\n` +
+        `🎟️ Kode Voucher: ${v.code}\n` +
+        `🏷️ Potongan: ${formatDiscountLabel(Number(v.reward_amount), maxDisc)}\n` +
+        `👥 Kuota terbatas: ${remainingQuota} orang tercepat!\n` +
+        (v.expires_at ? `⏳ Berlaku hingga: ${formatWib(v.expires_at)}\n` : "") +
+        `\nCara pakai:\n` +
+        `• Ketik /voucher ${v.code} untuk simpan ke akun (otomatis terpasang saat checkout), ATAU\n` +
+        `• Langsung masukkan kode ${v.code} di layar checkout produk!`
+      : `🎉 PROMO SPESIAL TOKO TUMBAL!\n\n` +
+        `Klaim kode voucher: ${v.code}\n` +
+        `🎁 Hadiah: Saldo GRATIS ${formatRupiah(Number(v.reward_amount))}\n` +
+        `👥 Kuota terbatas: ${remainingQuota} orang tercepat!\n` +
+        (v.expires_at ? `⏳ Berlaku hingga: ${formatWib(v.expires_at)}\n` : "") +
+        `\nCara klaim: ketik /voucher ${v.code} sekarang juga!`;
 
     await setUserState(ctx.from.id, "ADM_BROADCAST_CONFIRM", {
       message: promoText,
