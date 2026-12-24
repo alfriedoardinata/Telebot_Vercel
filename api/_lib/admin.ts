@@ -1,6 +1,6 @@
-import { Bot, Context, InlineKeyboard } from "grammy";
+import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
 import { BOT_TOKEN, escapeHtml, formatRupiah, isAdmin } from "./config.js";
-import { formatCookieStockLines, summarizeUserIds } from "./cookieFormat.js";
+import { extractShopeeUserId, formatCookieStockLines, summarizeUserIds } from "./cookieFormat.js";
 import {
   adminAddUserBalance,
   adminDeductUserBalance,
@@ -10,6 +10,7 @@ import {
   getMaintenanceMode,
   getProductById,
   getRestockNotifyEnabled,
+  getUserState,
   Product,
   setMaintenanceMode,
   setRestockNotifyEnabled,
@@ -18,6 +19,16 @@ import {
   syncProductStock,
   UserState,
 } from "./supabase.js";
+
+const STOCK_PICK_PAGE_SIZE = 10;
+type StockSortOrder = "asc" | "desc";
+
+interface StockPickState {
+  product_id: number;
+  page: number;
+  sort: StockSortOrder;
+  selected_ids: number[];
+}
 
 const BROADCAST_CHUNK_LIMIT = 800;
 const BROADCAST_CONCURRENCY = 25;
@@ -428,7 +439,296 @@ async function clearAllProductStock(productId: number): Promise<{ removed: numbe
   return { removed: deleted?.length || 0 };
 }
 
+function formatStockItemPreview(rawData: string): { shortBtn: string; lineHtml: string } {
+  const trimmed = String(rawData || "").trim();
+  const uid = extractShopeeUserId(trimmed);
+
+  if (uid) {
+    // Ambil potongan data setelah pemisah "|" jika sudah berformat "userid | cookie"
+    const pipeIdx = trimmed.indexOf("|");
+    const rest = pipeIdx !== -1 ? trimmed.slice(pipeIdx + 1).trim() : trimmed;
+    const snippet = rest.length > 22 ? `${rest.slice(0, 22)}…` : rest;
+    return {
+      shortBtn: uid.length > 14 ? `${uid.slice(0, 13)}…` : uid,
+      lineHtml: `<code>${escapeHtml(uid)}</code> | <code>${escapeHtml(snippet)}</code>`,
+    };
+  }
+
+  const shortBtn = trimmed.length > 14 ? `${trimmed.slice(0, 13)}…` : trimmed || "(kosong)";
+  const snippet = trimmed.length > 36 ? `${trimmed.slice(0, 36)}…` : trimmed || "(kosong)";
+  return {
+    shortBtn,
+    lineHtml: `<code>${escapeHtml(snippet)}</code>`,
+  };
+}
+
+function parseStockNumberInput(input: string, maxIndex: number): number[] {
+  const result = new Set<number>();
+  const parts = input.split(/[\s,;]+/).filter(Boolean);
+  for (const part of parts) {
+    const rangeMatch = part.match(/^(\d+)-(\d+)$/);
+    if (rangeMatch) {
+      let start = Number(rangeMatch[1]);
+      let end = Number(rangeMatch[2]);
+      if (start > end) [start, end] = [end, start];
+      const cappedEnd = Math.min(end, maxIndex);
+      for (let n = Math.max(1, start); n <= cappedEnd; n++) {
+        result.add(n);
+      }
+      continue;
+    }
+    if (/^\d+$/.test(part)) {
+      const n = Number(part);
+      if (n >= 1 && n <= maxIndex) result.add(n);
+    }
+  }
+  return Array.from(result).sort((a, b) => a - b);
+}
+
+async function deleteSelectedStocksByIds(
+  productId: number,
+  stockIds: number[]
+): Promise<{ removed: number; remaining: number }> {
+  const uniqueIds = Array.from(new Set(stockIds.filter((id) => Number.isSafeInteger(id) && id > 0)));
+  if (uniqueIds.length === 0) {
+    const remaining = await syncProductStock(productId);
+    return { removed: 0, remaining };
+  }
+
+  const { data: deleted, error } = await supabase
+    .from("product_stocks")
+    .delete()
+    .eq("product_id", productId)
+    .eq("is_used", false)
+    .in("id", uniqueIds)
+    .select("id");
+
+  if (error) throw new Error(`Gagal menghapus item stok terpilih: ${error.message}`);
+  const remaining = await syncProductStock(productId);
+  return { removed: deleted?.length || 0, remaining };
+}
+
+async function exportProductStockTxt(ctx: Context, productId: number): Promise<void> {
+  const product = await getProductById(productId);
+  if (!product || !product.is_active) {
+    await ctx.reply("⚠️ Produk tidak ditemukan.");
+    return;
+  }
+
+  void ctx.replyWithChatAction("upload_document").catch(() => {});
+
+  const allLines: string[] = [];
+  const pageSize = 1000;
+  let from = 0;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from("product_stocks")
+      .select("account_data")
+      .eq("product_id", product.id)
+      .eq("is_used", false)
+      .order("id", { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (error) {
+      await ctx.reply(`❌ Gagal mengambil data stok: <code>${escapeHtml(error.message)}</code>`, {
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    if (!data || data.length === 0) break;
+    for (const row of data) {
+      allLines.push(String(row.account_data || "").trim());
+    }
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+
+  if (allLines.length === 0) {
+    await ctx.reply(`ℹ️ Stok aktif untuk <b>${escapeHtml(product.name)}</b> saat ini kosong (0 item).`, {
+      parse_mode: "HTML",
+    });
+    return;
+  }
+
+  const safeName = product.name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || `Produk_${product.id}`;
+  const fileName = `Stok_${safeName}_${allLines.length}item.txt`;
+  const fileBuffer = Buffer.from(allLines.join("\n"), "utf-8");
+
+  await ctx.replyWithDocument(new InputFile(fileBuffer, fileName), {
+    caption:
+      `📥 <b>BACKUP SISA STOK AKTIF</b>\n` +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      `📦 <b>Produk:</b> ${escapeHtml(product.name)} (#${product.id})\n` +
+      `📊 <b>Total Tersedia:</b> <b>${allLines.length} item</b>\n` +
+      "<i>Urutan baris #1 = item paling lama (paling dulu dikirim ke pembeli).</i>",
+    parse_mode: "HTML",
+  });
+}
+
+async function showStockPicker(
+  ctx: Context,
+  state: StockPickState,
+  edit = true,
+  bannerNotice?: string
+): Promise<void> {
+  if (!ctx.from) return;
+
+  const [product, countRes] = await Promise.all([
+    getProductById(state.product_id),
+    supabase
+      .from("product_stocks")
+      .select("id", { count: "exact", head: true })
+      .eq("product_id", state.product_id)
+      .eq("is_used", false),
+  ]);
+
+  if (!product || !product.is_active) {
+    await clearUserState(ctx.from.id);
+    await ctx.reply("⚠️ Produk tidak ditemukan atau sudah dihapus.");
+    return;
+  }
+
+  const totalCount = countRes.count || 0;
+  if (totalCount === 0) {
+    await clearUserState(ctx.from.id);
+    const kb = new InlineKeyboard()
+      .text("📦 Isi Stok Lagi", `adm_stock_prod_${product.id}`).success()
+      .row()
+      .text("📉 Pilih Produk Lain", "adm_del_stock_list").primary()
+      .text("⚙️ Panel Admin", "adm_panel");
+
+    const emptyText =
+      (bannerNotice ? `${bannerNotice}\n\n` : "") +
+      `📋 <b>PILIH & HAPUS ITEM STOK: ${escapeHtml(product.name)}</b>\n` +
+      "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      "ℹ️ Semua stok produk ini saat ini sudah kosong (<b>0 item [HABIS]</b>).";
+
+    if (edit) {
+      try {
+        await ctx.editMessageText(emptyText, { parse_mode: "HTML", reply_markup: kb });
+        return;
+      } catch {}
+    }
+    await ctx.reply(emptyText, { parse_mode: "HTML", reply_markup: kb });
+    return;
+  }
+
+  const totalPages = Math.max(1, Math.ceil(totalCount / STOCK_PICK_PAGE_SIZE));
+  const safePage = Math.min(Math.max(1, state.page), totalPages);
+  const offset = (safePage - 1) * STOCK_PICK_PAGE_SIZE;
+
+  const { data: items, error } = await supabase
+    .from("product_stocks")
+    .select("id, account_data")
+    .eq("product_id", product.id)
+    .eq("is_used", false)
+    .order("id", { ascending: state.sort === "asc" })
+    .range(offset, offset + STOCK_PICK_PAGE_SIZE - 1);
+
+  if (error) {
+    await ctx.reply(`❌ Gagal memuat daftar stok: <code>${escapeHtml(error.message)}</code>`, {
+      parse_mode: "HTML",
+    });
+    return;
+  }
+
+  const rows = items || [];
+  const selectedSet = new Set(state.selected_ids);
+  const nextState: StockPickState = {
+    product_id: product.id,
+    page: safePage,
+    sort: state.sort,
+    selected_ids: Array.from(selectedSet),
+  };
+
+  await setUserState(ctx.from.id, "ADM_PICK_STOCK", nextState as unknown as Record<string, unknown>);
+
+  const sortLabel =
+    state.sort === "asc"
+      ? "#1 Terlama (paling dulu dikirim ke pembeli)"
+      : "#1 Terbaru (baru saja dimasukkan)";
+
+  const listLines = rows.map((row: any, idx: number) => {
+    const globalNum = offset + idx + 1;
+    const isChecked = selectedSet.has(Number(row.id));
+    const { lineHtml } = formatStockItemPreview(String(row.account_data || ""));
+    return `${isChecked ? "✅" : "⬜"} <b>#${globalNum}.</b> ${lineHtml}`;
+  });
+
+  const text =
+    (bannerNotice ? `${bannerNotice}\n\n` : "") +
+    `📋 <b>PILIH & HAPUS ITEM STOK: ${escapeHtml(product.name)}</b>\n` +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    `📊 <b>Total Aktif:</b> ${totalCount} item • <b>Hal ${safePage}/${totalPages}</b>\n` +
+    `⇅ <b>Urutan:</b> <i>${sortLabel}</i>\n` +
+    `☑️ <b>Dipilih untuk dihapus:</b> <b>${selectedSet.size} item</b>\n` +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    listLines.join("\n") +
+    "\n━━━━━━━━━━━━━━━━━━━━━━\n" +
+    "💡 <i>Ketuk tombol nomor di bawah untuk centang/batal, atau langsung ketik angka di chat (contoh: <code>3</code> atau <code>2, 4, 6</code> atau <code>1-3</code>).</i>";
+
+  const kb = new InlineKeyboard();
+
+  // Tombol pilih item (2 kolom per baris agar ringkas)
+  for (let i = 0; i < rows.length; i++) {
+    const row: any = rows[i];
+    const stockId = Number(row.id);
+    const globalNum = offset + i + 1;
+    const isChecked = selectedSet.has(stockId);
+    const { shortBtn } = formatStockItemPreview(String(row.account_data || ""));
+    const label = `${isChecked ? "✅" : "⬜"} #${globalNum} • ${shortBtn}`;
+
+    if (isChecked) {
+      kb.text(label, `adm_pick_tog_${stockId}`).danger();
+    } else {
+      kb.text(label, `adm_pick_tog_${stockId}`);
+    }
+    if (i % 2 === 1) kb.row();
+  }
+  if (rows.length % 2 === 1) kb.row();
+
+  // Tombol eksekusi hapus jika ada item terpilih
+  if (selectedSet.size > 0) {
+    kb.text(`🗑️ Hapus ${selectedSet.size} Item Terpilih`, "adm_pick_del").danger()
+      .text("🧹 Batal Pilih", "adm_pick_clear")
+      .row();
+  }
+
+  // Navigasi halaman jika lebih dari 1 halaman
+  if (totalPages > 1) {
+    if (safePage > 1) {
+      kb.text("⬅️ Prev", `adm_pick_page_${safePage - 1}`);
+    }
+    kb.text(`📄 ${safePage}/${totalPages}`, "adm_noop");
+    if (safePage < totalPages) {
+      kb.text("Next ➡️", `adm_pick_page_${safePage + 1}`);
+    }
+    kb.row();
+  }
+
+  // Utilitas urutan & download .txt
+  kb.text(
+    state.sort === "asc" ? "⇅ Urut: Terlama (FIFO)" : "⇅ Urut: Terbaru (LIFO)",
+    "adm_pick_sort"
+  ).primary()
+    .text("📥 Download .txt", `adm_export_stock_${product.id}`).primary()
+    .row()
+    .text("🔙 Menu Stok Produk", `adm_del_stock_prod_${product.id}`)
+    .text("⚙️ Panel Admin", "adm_panel");
+
+  if (edit) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
+      return;
+    } catch {}
+  }
+  await ctx.reply(text, { parse_mode: "HTML", reply_markup: kb });
+}
+
 async function showReduceStockOptions(ctx: Context, productId: number, edit = true): Promise<void> {
+  if (ctx.from) await clearUserState(ctx.from.id);
   const product = await getProductById(productId);
   if (!product || !product.is_active) {
     await ctx.reply("⚠️ Produk tidak ditemukan.");
@@ -437,9 +737,14 @@ async function showReduceStockOptions(ctx: Context, productId: number, edit = tr
 
   const kb = new InlineKeyboard();
   if (product.stock > 0) {
-    kb.text("➖ Kurangi Jumlah Stok", `adm_reduce_qty_${product.id}`).primary().row();
     if (product.delivery_type === "AUTO_TXT") {
-      kb.text("🔍 Hapus Stok via Kata Kunci", `adm_del_stock_kw_${product.id}`).primary().row();
+      kb.text("📋 Pilih & Hapus Item Stok", `adm_pick_open_${product.id}`).primary().row();
+      kb.text("➖ Kurangi Jumlah", `adm_reduce_qty_${product.id}`).primary()
+        .text("🔍 Hapus Kata Kunci", `adm_del_stock_kw_${product.id}`).primary()
+        .row();
+      kb.text("📥 Download Sisa Stok (.txt)", `adm_export_stock_${product.id}`).row();
+    } else {
+      kb.text("➖ Kurangi Jumlah Stok", `adm_reduce_qty_${product.id}`).primary().row();
     }
     kb.text("🧹 Kosongkan Semua Stok (Jadi 0)", `adm_clear_stock_confirm_${product.id}`).danger().row();
   }
@@ -1285,6 +1590,77 @@ export async function handleAdminStateInput(
       return true;
     }
 
+    case "ADM_PICK_STOCK": {
+      const productId = Number(userState.payload?.product_id);
+      const page = Number(userState.payload?.page || 1);
+      const sort: StockSortOrder = userState.payload?.sort === "desc" ? "desc" : "asc";
+      const existingSelected = Array.isArray(userState.payload?.selected_ids)
+        ? (userState.payload.selected_ids as any[]).map((x) => Number(x)).filter((x) => x > 0)
+        : [];
+
+      if (!text) return true;
+
+      // Ambil daftar ID stok aktif sesuai urutan aktif (hanya kolom id, sangat ringan)
+      const allIds: number[] = [];
+      const batchSize = 1000;
+      let offset = 0;
+      while (true) {
+        const { data } = await supabase
+          .from("product_stocks")
+          .select("id")
+          .eq("product_id", productId)
+          .eq("is_used", false)
+          .order("id", { ascending: sort === "asc" })
+          .range(offset, offset + batchSize - 1);
+        if (!data || data.length === 0) break;
+        for (const r of data) allIds.push(Number(r.id));
+        if (data.length < batchSize) break;
+        offset += batchSize;
+      }
+
+      if (allIds.length === 0) {
+        await clearUserState(ctx.from.id);
+        await ctx.reply("ℹ️ Semua stok produk ini sudah kosong (0 item).");
+        return true;
+      }
+
+      const indices = parseStockNumberInput(text, allIds.length);
+      if (indices.length === 0) {
+        await ctx.reply(
+          `⚠️ Nomor urut tidak valid.\nKetik angka antara <b>1 – ${allIds.length}</b> (contoh: <code>3</code>, <code>2, 5, 7</code>, atau <code>1-4</code>).`,
+          { parse_mode: "HTML" }
+        );
+        return true;
+      }
+
+      const targetIds = indices.map((n) => allIds[n - 1]);
+      const selectedSet = new Set(existingSelected);
+      const allAlreadySelected = targetIds.every((id) => selectedSet.has(id));
+      if (allAlreadySelected) {
+        for (const id of targetIds) selectedSet.delete(id);
+      } else {
+        for (const id of targetIds) selectedSet.add(id);
+      }
+
+      const firstTargetPage = Math.ceil(indices[0] / STOCK_PICK_PAGE_SIZE);
+      const notice = allAlreadySelected
+        ? `ℹ️ Batal pilih nomor: <b>${indices.map((n) => `#${n}`).join(", ")}</b>`
+        : `☑️ Ditandai untuk dihapus: <b>${indices.map((n) => `#${n}`).join(", ")}</b> — tekan tombol merah <b>🗑️ Hapus</b> di bawah untuk menghapus.`;
+
+      await showStockPicker(
+        ctx,
+        {
+          product_id: productId,
+          page: firstTargetPage || page,
+          sort,
+          selected_ids: Array.from(selectedSet),
+        },
+        false,
+        notice
+      );
+      return true;
+    }
+
     case "ADM_REDUCE_STOCK_QTY": {
       const productId = Number(userState.payload?.product_id);
       const product = await getProductById(productId);
@@ -1836,10 +2212,8 @@ export function registerAdminHandlers(bot: Bot): void {
   // --- Kurangi / Hapus Stok ---
   bot.callbackQuery("adm_del_stock_list", async (ctx) => {
     if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
-    try {
-      await ctx.answerCallbackQuery();
-    } catch {}
-    const products = await getActiveProducts();
+    void ctx.answerCallbackQuery().catch(() => {});
+    const [, products] = await Promise.all([clearUserState(ctx.from.id), getActiveProducts()]);
     const kb = new InlineKeyboard();
     for (const p of products) {
       const badge = p.delivery_type === "MANUAL" ? "🤝" : "📄";
@@ -1855,17 +2229,163 @@ export function registerAdminHandlers(bot: Bot): void {
     await ctx.editMessageText(
       "📉 <b>KURANGI / HAPUS STOK PRODUK</b>\n" +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
-        "Pilih produk yang ingin dikurangi atau dikosongkan stoknya:",
+        "Pilih produk yang ingin dikurangi, dipilih itemnya, atau dikosongkan stoknya:",
       { parse_mode: "HTML", reply_markup: kb }
     );
   });
 
   bot.callbackQuery(/^adm_del_stock_prod_(\d+)$/, async (ctx) => {
     if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
-    try {
-      await ctx.answerCallbackQuery();
-    } catch {}
+    void ctx.answerCallbackQuery().catch(() => {});
     await showReduceStockOptions(ctx, Number(ctx.match[1]), true);
+  });
+
+  // --- Pilih & Hapus Item Stok Interaktif (Multi-Centang + Pagination + Export .txt) ---
+  bot.callbackQuery("adm_noop", async (ctx) => {
+    void ctx.answerCallbackQuery().catch(() => {});
+  });
+
+  bot.callbackQuery(/^adm_pick_open_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    void ctx.answerCallbackQuery().catch(() => {});
+    await showStockPicker(
+      ctx,
+      {
+        product_id: Number(ctx.match[1]),
+        page: 1,
+        sort: "asc",
+        selected_ids: [],
+      },
+      true
+    );
+  });
+
+  bot.callbackQuery(/^adm_pick_tog_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    void ctx.answerCallbackQuery().catch(() => {});
+
+    const stockId = Number(ctx.match[1]);
+    const st = await getUserState(ctx.from.id);
+    if (!st || st.state !== "ADM_PICK_STOCK") {
+      await ctx.reply("⚠️ Sesi pilih stok sudah berakhir. Buka kembali dari menu <b>📉 Kurangi / Hapus Stok</b>.", {
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    const productId = Number(st.payload?.product_id);
+    const page = Number(st.payload?.page || 1);
+    const sort: StockSortOrder = st.payload?.sort === "desc" ? "desc" : "asc";
+    const selectedSet = new Set<number>(
+      Array.isArray(st.payload?.selected_ids)
+        ? (st.payload.selected_ids as any[]).map((x) => Number(x)).filter((x) => x > 0)
+        : []
+    );
+
+    if (selectedSet.has(stockId)) {
+      selectedSet.delete(stockId);
+    } else {
+      selectedSet.add(stockId);
+    }
+
+    await showStockPicker(
+      ctx,
+      { product_id: productId, page, sort, selected_ids: Array.from(selectedSet) },
+      true
+    );
+  });
+
+  bot.callbackQuery(/^adm_pick_page_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    void ctx.answerCallbackQuery().catch(() => {});
+
+    const targetPage = Number(ctx.match[1]);
+    const st = await getUserState(ctx.from.id);
+    if (!st || st.state !== "ADM_PICK_STOCK") return;
+
+    const productId = Number(st.payload?.product_id);
+    const sort: StockSortOrder = st.payload?.sort === "desc" ? "desc" : "asc";
+    const selectedIds = Array.isArray(st.payload?.selected_ids)
+      ? (st.payload.selected_ids as any[]).map((x) => Number(x)).filter((x) => x > 0)
+      : [];
+
+    await showStockPicker(ctx, { product_id: productId, page: targetPage, sort, selected_ids: selectedIds }, true);
+  });
+
+  bot.callbackQuery("adm_pick_sort", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    void ctx.answerCallbackQuery().catch(() => {});
+
+    const st = await getUserState(ctx.from.id);
+    if (!st || st.state !== "ADM_PICK_STOCK") return;
+
+    const productId = Number(st.payload?.product_id);
+    const nextSort: StockSortOrder = st.payload?.sort === "desc" ? "asc" : "desc";
+    const selectedIds = Array.isArray(st.payload?.selected_ids)
+      ? (st.payload.selected_ids as any[]).map((x) => Number(x)).filter((x) => x > 0)
+      : [];
+
+    await showStockPicker(ctx, { product_id: productId, page: 1, sort: nextSort, selected_ids: selectedIds }, true);
+  });
+
+  bot.callbackQuery("adm_pick_clear", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    void ctx.answerCallbackQuery().catch(() => {});
+
+    const st = await getUserState(ctx.from.id);
+    if (!st || st.state !== "ADM_PICK_STOCK") return;
+
+    const productId = Number(st.payload?.product_id);
+    const page = Number(st.payload?.page || 1);
+    const sort: StockSortOrder = st.payload?.sort === "desc" ? "desc" : "asc";
+
+    await showStockPicker(ctx, { product_id: productId, page, sort, selected_ids: [] }, true);
+  });
+
+  bot.callbackQuery("adm_pick_del", async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    const st = await getUserState(ctx.from.id);
+    if (!st || st.state !== "ADM_PICK_STOCK") {
+      return ctx.answerCallbackQuery({ text: "Sesi sudah berakhir.", show_alert: true });
+    }
+
+    const productId = Number(st.payload?.product_id);
+    const page = Number(st.payload?.page || 1);
+    const sort: StockSortOrder = st.payload?.sort === "desc" ? "desc" : "asc";
+    const selectedIds = Array.isArray(st.payload?.selected_ids)
+      ? (st.payload.selected_ids as any[]).map((x) => Number(x)).filter((x) => x > 0)
+      : [];
+
+    if (selectedIds.length === 0) {
+      return ctx.answerCallbackQuery({ text: "Pilih minimal 1 item dulu.", show_alert: true });
+    }
+
+    void ctx.answerCallbackQuery().catch(() => {});
+
+    try {
+      const { removed, remaining } = await deleteSelectedStocksByIds(productId, selectedIds);
+      const notice =
+        removed > 0
+          ? `✅ <b>Berhasil menghapus ${removed} item stok terpilih!</b> (Sisa stok sekarang: <b>${remaining} item</b>)`
+          : "ℹ️ Item yang dipilih sudah terjual atau sudah terhapus sebelumnya.";
+
+      await showStockPicker(
+        ctx,
+        { product_id: productId, page, sort, selected_ids: [] },
+        true,
+        notice
+      );
+    } catch (err: any) {
+      await ctx.reply(`❌ Gagal menghapus stok terpilih: <code>${escapeHtml(err.message)}</code>`, {
+        parse_mode: "HTML",
+      });
+    }
+  });
+
+  bot.callbackQuery(/^adm_export_stock_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCallbackQuery({ text: "Khusus Admin!", show_alert: true });
+    void ctx.answerCallbackQuery().catch(() => {});
+    await exportProductStockTxt(ctx, Number(ctx.match[1]));
   });
 
   bot.callbackQuery(/^adm_reduce_qty_(\d+)$/, async (ctx) => {
