@@ -1,5 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
-import { SUPABASE_KEY, SUPABASE_URL } from "./config.js";
+import { formatRupiah, SUPABASE_KEY, SUPABASE_URL } from "./config.js";
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -451,6 +451,7 @@ export interface DiscountVoucherSummary {
   code: string;
   discountPercent: number;
   maxDiscount: number | null;
+  minPurchase: number | null;
   expiresAt: string | null;
   isClaimed: boolean;
 }
@@ -522,6 +523,7 @@ export async function claimVoucher(
   voucherType: VoucherType;
   reward: number;
   maxDiscount: number | null;
+  minPurchase: number | null;
   expiresAt: string | null;
   newBalance: number;
 }> {
@@ -537,13 +539,18 @@ export async function claimVoucher(
       row?.voucher_type === "DISCOUNT_PERCENT" ? "DISCOUNT_PERCENT" : "BALANCE";
     const maxDiscRaw = Number(row?.max_discount || 0);
     let expiresAt: string | null = null;
+    let minPurchase: number | null = null;
     if (row?.ok && voucherType === "DISCOUNT_PERCENT") {
       const { data: vMeta } = await supabase
         .from("vouchers")
-        .select("expires_at")
+        .select("expires_at, min_purchase")
         .eq("code", cleanCode)
         .maybeSingle();
       expiresAt = vMeta?.expires_at ? String(vMeta.expires_at) : null;
+      minPurchase =
+        vMeta?.min_purchase != null && Number(vMeta.min_purchase) > 0
+          ? Number(vMeta.min_purchase)
+          : null;
     }
     return {
       ok: Boolean(row?.ok),
@@ -551,6 +558,7 @@ export async function claimVoucher(
       voucherType,
       reward: Number(row?.reward || 0),
       maxDiscount: maxDiscRaw > 0 ? maxDiscRaw : null,
+      minPurchase,
       expiresAt,
       newBalance: Number(row?.new_balance || 0),
     };
@@ -571,6 +579,7 @@ export async function claimVoucher(
   const voucherType: VoucherType =
     v?.voucher_type === "DISCOUNT_PERCENT" ? "DISCOUNT_PERCENT" : "BALANCE";
   const maxDiscount = v?.max_discount && Number(v.max_discount) > 0 ? Number(v.max_discount) : null;
+  const minPurchase = v?.min_purchase && Number(v.min_purchase) > 0 ? Number(v.min_purchase) : null;
   const expiresAt = v?.expires_at ? String(v.expires_at) : null;
 
   if (!v || !v.is_active) {
@@ -580,6 +589,7 @@ export async function claimVoucher(
       voucherType,
       reward: 0,
       maxDiscount: null,
+      minPurchase: null,
       expiresAt: null,
       newBalance: 0,
     };
@@ -591,6 +601,7 @@ export async function claimVoucher(
       voucherType,
       reward: 0,
       maxDiscount: null,
+      minPurchase: null,
       expiresAt,
       newBalance: 0,
     };
@@ -602,6 +613,7 @@ export async function claimVoucher(
       voucherType,
       reward: 0,
       maxDiscount: null,
+      minPurchase: null,
       expiresAt,
       newBalance: 0,
     };
@@ -620,6 +632,7 @@ export async function claimVoucher(
         voucherType,
         reward: 0,
         maxDiscount,
+        minPurchase,
         expiresAt,
         newBalance: 0,
       };
@@ -637,6 +650,7 @@ export async function claimVoucher(
       voucherType,
       reward: Number(v.reward_amount),
       maxDiscount,
+      minPurchase,
       expiresAt,
       newBalance: bal,
     };
@@ -650,6 +664,7 @@ export async function claimVoucher(
     voucherType: "BALANCE",
     reward: legacyRes.reward,
     maxDiscount: null,
+    minPurchase: null,
     expiresAt,
     newBalance: legacyRes.newBalance,
   };
@@ -766,10 +781,12 @@ export async function getUserActiveDiscountVouchers(
     const v = byCode.get(code);
     if (!v) continue;
     const maxDisc = v.max_discount != null && Number(v.max_discount) > 0 ? Number(v.max_discount) : null;
+    const minPurch = v.min_purchase != null && Number(v.min_purchase) > 0 ? Number(v.min_purchase) : null;
     result.push({
       code: String(v.code),
       discountPercent: Number(v.reward_amount),
       maxDiscount: maxDisc,
+      minPurchase: minPurch,
       expiresAt: v.expires_at ? String(v.expires_at) : null,
       isClaimed: true,
     });
@@ -779,7 +796,8 @@ export async function getUserActiveDiscountVouchers(
 
 export async function previewDiscountVoucherForUser(
   code: string,
-  userId: number
+  userId: number,
+  subtotal?: number
 ): Promise<{ ok: boolean; reason: string; voucher?: DiscountVoucherSummary }> {
   const cleanCode = code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
   if (!cleanCode || cleanCode.length < 2) {
@@ -806,6 +824,15 @@ export async function previewDiscountVoucherForUser(
   }
   if (v.expires_at && new Date(v.expires_at).getTime() < Date.now()) {
     return { ok: false, reason: "Kode voucher diskon sudah kadaluarsa." };
+  }
+
+  const minPurch = v.min_purchase != null && Number(v.min_purchase) > 0 ? Number(v.min_purchase) : null;
+  if (typeof subtotal === "number" && minPurch && subtotal < minPurch) {
+    const kurang = minPurch - subtotal;
+    return {
+      ok: false,
+      reason: `Minimal belanja ${formatRupiah(minPurch)} untuk memakai kode "${cleanCode}" (total belanja Anda ${formatRupiah(subtotal)}, kurang ${formatRupiah(kurang)}).`,
+    };
   }
 
   const { data: claim } = await supabase
@@ -840,6 +867,7 @@ export async function previewDiscountVoucherForUser(
       code: String(v.code),
       discountPercent: Number(v.reward_amount),
       maxDiscount: maxDisc,
+      minPurchase: minPurch,
       expiresAt: v.expires_at ? String(v.expires_at) : null,
       isClaimed,
     },
@@ -849,12 +877,14 @@ export async function previewDiscountVoucherForUser(
 export async function useOrReserveDiscountVoucher(
   code: string,
   userId: number,
-  mode: "USED" | "RESERVED"
+  mode: "USED" | "RESERVED",
+  subtotal = 0
 ): Promise<{
   ok: boolean;
   reason: string;
   discountPercent: number;
   maxDiscount: number | null;
+  minPurchase: number | null;
   wasPreclaimed: boolean;
 }> {
   const cleanCode = code.trim().toUpperCase();
@@ -862,29 +892,33 @@ export async function useOrReserveDiscountVoucher(
     p_code: cleanCode,
     p_user_id: userId,
     p_mode: mode,
+    p_subtotal: Math.max(0, Math.round(subtotal)),
   });
 
   if (!error) {
     const row = Array.isArray(data) ? data[0] : data;
     const maxDisc = Number(row?.max_discount || 0);
+    const minPurch = Number(row?.min_purchase || 0);
     return {
       ok: Boolean(row?.ok),
       reason: String(row?.reason || ""),
       discountPercent: Number(row?.discount_percent || 0),
       maxDiscount: maxDisc > 0 ? maxDisc : null,
+      minPurchase: minPurch > 0 ? minPurch : null,
       wasPreclaimed: Boolean(row?.was_preclaimed),
     };
   }
 
   console.error("RPC use_or_reserve_discount_voucher fallback:", error.message);
 
-  const preview = await previewDiscountVoucherForUser(cleanCode, userId);
+  const preview = await previewDiscountVoucherForUser(cleanCode, userId, subtotal);
   if (!preview.ok || !preview.voucher) {
     return {
       ok: false,
       reason: preview.reason,
       discountPercent: 0,
       maxDiscount: null,
+      minPurchase: null,
       wasPreclaimed: false,
     };
   }
@@ -905,6 +939,7 @@ export async function useOrReserveDiscountVoucher(
       reason: "OK",
       discountPercent: preview.voucher.discountPercent,
       maxDiscount: preview.voucher.maxDiscount,
+      minPurchase: preview.voucher.minPurchase,
       wasPreclaimed: true,
     };
   }
@@ -921,6 +956,7 @@ export async function useOrReserveDiscountVoucher(
       reason: "Kode voucher diskon sudah digunakan atau diklaim sebelumnya.",
       discountPercent: 0,
       maxDiscount: null,
+      minPurchase: null,
       wasPreclaimed: false,
     };
   }
@@ -940,6 +976,7 @@ export async function useOrReserveDiscountVoucher(
     reason: "OK",
     discountPercent: preview.voucher.discountPercent,
     maxDiscount: preview.voucher.maxDiscount,
+    minPurchase: preview.voucher.minPurchase,
     wasPreclaimed: false,
   };
 }

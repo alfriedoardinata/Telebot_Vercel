@@ -11,15 +11,22 @@ import {
   VoucherType,
 } from "./supabase.js";
 
-export function formatDiscountLabel(percent: number, maxDiscount?: number | null): string {
-  const maxTxt = maxDiscount && maxDiscount > 0 ? ` (Maks. ${formatRupiah(maxDiscount)})` : "";
-  return `Diskon ${percent}%${maxTxt}`;
+export function formatDiscountLabel(
+  percent: number,
+  maxDiscount?: number | null,
+  minPurchase?: number | null
+): string {
+  const details: string[] = [];
+  if (maxDiscount && maxDiscount > 0) details.push(`Maks. ${formatRupiah(maxDiscount)}`);
+  if (minPurchase && minPurchase > 0) details.push(`Min. belanja ${formatRupiah(minPurchase)}`);
+  return `Diskon ${percent}%${details.length > 0 ? ` (${details.join(" • ")})` : ""}`;
 }
 
 function formatVoucherBenefit(v: any): string {
   if (v?.voucher_type === "DISCOUNT_PERCENT") {
     const maxDisc = v.max_discount != null && Number(v.max_discount) > 0 ? Number(v.max_discount) : null;
-    return `🏷️ ${formatDiscountLabel(Number(v.reward_amount), maxDisc)}`;
+    const minPurch = v.min_purchase != null && Number(v.min_purchase) > 0 ? Number(v.min_purchase) : null;
+    return `🏷️ ${formatDiscountLabel(Number(v.reward_amount), maxDisc, minPurch)}`;
   }
   return `💰 Bonus Saldo ${formatRupiah(Number(v.reward_amount))}`;
 }
@@ -68,7 +75,7 @@ export async function processVoucherClaim(ctx: Context, rawCode: string): Promis
     .text("🏠 Menu Utama", "menu_start");
 
   if (res.voucherType === "DISCOUNT_PERCENT") {
-    const discLabel = formatDiscountLabel(res.reward, res.maxDiscount);
+    const discLabel = formatDiscountLabel(res.reward, res.maxDiscount, res.minPurchase);
     await ctx.reply(
       "🎉 <b>VOUCHER DISKON BERHASIL DIKLAIM!</b>\n" +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -76,7 +83,9 @@ export async function processVoucherClaim(ctx: Context, rawCode: string): Promis
         `🏷️ <b>Potongan:</b> <b>${escapeHtml(discLabel)}</b>\n` +
         (res.expiresAt ? `⏳ <b>Berlaku Hingga:</b> ${formatWib(res.expiresAt)}\n` : "") +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
-        "✅ Voucher tersimpan di akun Anda dan akan <b>otomatis terpasang</b> saat checkout produk!",
+        "✅ Voucher tersimpan di akun Anda dan akan <b>otomatis terpasang</b> saat checkout produk" +
+        (res.minPurchase ? ` (minimal belanja ${formatRupiah(res.minPurchase)})` : "") +
+        "!",
       { parse_mode: "HTML", reply_markup: kb }
     );
 
@@ -173,16 +182,20 @@ const ADMIN_CREATE_VOUCHER_HELP =
   "➕ <b>BUAT KODE VOUCHER BARU</b>\n" +
   "━━━━━━━━━━━━━━━━━━━━━━\n" +
   "Kirim dengan format:\n" +
-  "<code>KODE | NILAI | KUOTA | HARI_AKTIF | MAKS_POTONGAN</code>\n\n" +
+  "<code>KODE | NILAI | KUOTA | HARI_AKTIF | MAKS_POTONGAN | MIN_BELANJA</code>\n\n" +
   "1️⃣ <b>Voucher Diskon Persen</b> <i>(pakai tanda %)</i>:\n" +
   "• <code>DISKON10 | 10% | 50 | 3</code>\n" +
-  "  <i>(Diskon 10%, kuota 50 user, aktif 3 hari, tanpa batas maks)</i>\n" +
+  "  <i>(Diskon 10%, kuota 50, aktif 3 hari, tanpa batas maks/min)</i>\n" +
   "• <code>DISKON20 | 20% | 50 | 3 | 10000</code>\n" +
-  "  <i>(Diskon 20%, kuota 50 user, aktif 3 hari, maks potongan Rp 10.000)</i>\n\n" +
+  "  <i>(Diskon 20%, maks potongan Rp 10.000)</i>\n" +
+  "• <code>HEMAT15 | 15% | 50 | 3 | 10000 | 25000</code>\n" +
+  "  <i>(Diskon 15%, maks Rp 10.000, min. belanja Rp 25.000)</i>\n" +
+  "• <code>PROMO10 | 10% | 50 | 3 | 0 | 20000</code>\n" +
+  "  <i>(Diskon 10%, tanpa batas maks, min. belanja Rp 20.000)</i>\n\n" +
   "2️⃣ <b>Voucher Bonus Saldo</b> <i>(nominal rupiah)</i>:\n" +
   "• <code>GAJIAN | 2000 | 50 | 3</code>\n" +
   "  <i>(Bonus saldo Rp 2.000, kuota 50 user, aktif 3 hari)</i>\n\n" +
-  "💡 <i>HARI_AKTIF (isi 0 = tanpa batas waktu) dan MAKS_POTONGAN bersifat opsional.</i>";
+  "💡 <i>HARI_AKTIF, MAKS_POTONGAN, dan MIN_BELANJA bersifat opsional (isi 0 jika tidak dibatasi).</i>";
 
 export async function handleVoucherStateInput(
   ctx: Context,
@@ -216,6 +229,8 @@ export async function handleVoucherStateInput(
     const days = parts[3] ? Number(parts[3].replace(/[^\d]/g, "")) : 0;
     const rawMaxDiscount = parts[4] ? Number(parts[4].replace(/[^\d]/g, "")) : 0;
     const maxDiscount = isPercent && Number.isSafeInteger(rawMaxDiscount) && rawMaxDiscount > 0 ? rawMaxDiscount : null;
+    const rawMinPurchase = parts[5] ? Number(parts[5].replace(/[^\d]/g, "")) : 0;
+    const minPurchase = isPercent && Number.isSafeInteger(rawMinPurchase) && rawMinPurchase > 0 ? rawMinPurchase : 0;
 
     if (!code || code.length < 2 || code.length > 32) {
       await ctx.reply("⚠️ Kode voucher harus 2–32 karakter (huruf/angka tanpa spasi).", {
@@ -255,6 +270,7 @@ export async function handleVoucherStateInput(
       voucher_type: voucherType,
       reward_amount: reward,
       max_discount: maxDiscount,
+      min_purchase: minPurchase,
       max_uses: maxUses,
       used_count: 0,
       expires_at: expiresAt,
@@ -265,6 +281,14 @@ export async function handleVoucherStateInput(
 
     if (error) {
       const msg = error.message || "";
+      if (msg.includes("min_purchase")) {
+        await ctx.reply(
+          "❌ <b>Database Supabase belum di-upgrade ke V4!</b>\n\n" +
+            "Jalankan file <code>supabase_upgrade_v4_min_purchase.sql</code> 1x di Supabase Dashboard → SQL Editor → Run, lalu ulangi buat voucher.",
+          { parse_mode: "HTML", reply_markup: cancelKb }
+        );
+        return true;
+      }
       if (msg.includes("voucher_type") || msg.includes("max_discount")) {
         await ctx.reply(
           "❌ <b>Database Supabase belum di-upgrade ke V3!</b>\n\n" +
@@ -288,7 +312,7 @@ export async function handleVoucherStateInput(
       .text("⚙️ Panel Admin", "adm_panel");
 
     const benefitLine = isPercent
-      ? `🏷️ <b>Potongan Diskon:</b> ${escapeHtml(formatDiscountLabel(reward, maxDiscount))}\n`
+      ? `🏷️ <b>Potongan Diskon:</b> ${escapeHtml(formatDiscountLabel(reward, maxDiscount, minPurchase || null))}\n`
       : `💰 <b>Bonus Saldo:</b> ${formatRupiah(reward)}\n`;
 
     await ctx.reply(
@@ -317,7 +341,7 @@ async function buildVoucherPromptText(userId: number): Promise<string> {
       activeDiscounts
         .map(
           (v) =>
-            `• <code>${escapeHtml(v.code)}</code> — ${escapeHtml(formatDiscountLabel(v.discountPercent, v.maxDiscount))}` +
+            `• <code>${escapeHtml(v.code)}</code> — ${escapeHtml(formatDiscountLabel(v.discountPercent, v.maxDiscount, v.minPurchase))}` +
             (v.expiresAt ? ` <i>(s/d ${formatWib(v.expiresAt)})</i>` : "")
         )
         .join("\n") +
@@ -411,11 +435,12 @@ export function registerVoucherHandlers(bot: Bot): void {
     const remainingQuota = Math.max(0, Number(v.max_uses) - Number(v.used_count));
     const isDiscount = v.voucher_type === "DISCOUNT_PERCENT";
     const maxDisc = v.max_discount != null && Number(v.max_discount) > 0 ? Number(v.max_discount) : null;
+    const minPurch = v.min_purchase != null && Number(v.min_purchase) > 0 ? Number(v.min_purchase) : null;
 
     const promoText = isDiscount
       ? `🎉 PROMO DISKON SPESIAL TOKO TUMBAL!\n\n` +
         `🎟️ Kode Voucher: ${v.code}\n` +
-        `🏷️ Potongan: ${formatDiscountLabel(Number(v.reward_amount), maxDisc)}\n` +
+        `🏷️ Potongan: ${formatDiscountLabel(Number(v.reward_amount), maxDisc, minPurch)}\n` +
         `👥 Kuota terbatas: ${remainingQuota} orang tercepat!\n` +
         (v.expires_at ? `⏳ Berlaku hingga: ${formatWib(v.expires_at)}\n` : "") +
         `\nCara pakai:\n` +
