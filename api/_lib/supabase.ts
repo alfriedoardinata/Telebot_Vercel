@@ -484,31 +484,51 @@ export function calculatePercentDiscount(
 
 async function releaseStaleReservedClaimIfNeeded(claim: any): Promise<string> {
   const currentStatus = String(claim?.status || "USED");
-  if (currentStatus !== "RESERVED" || !claim?.transaction_id) {
+  if (currentStatus !== "RESERVED") {
     return currentStatus;
   }
 
-  const { data: trx } = await supabase
-    .from("transactions")
-    .select("status, expired_at")
-    .eq("id", claim.transaction_id)
-    .maybeSingle();
+  let isStale = false;
+  if (!claim?.transaction_id) {
+    const claimedAtMs = claim?.claimed_at ? new Date(claim.claimed_at).getTime() : 0;
+    isStale = claimedAtMs > 0 && Date.now() - claimedAtMs > 2 * 60 * 1000;
+  } else {
+    const { data: trx } = await supabase
+      .from("transactions")
+      .select("status, expired_at")
+      .eq("id", claim.transaction_id)
+      .maybeSingle();
 
-  const isStale =
-    !trx ||
-    trx.status === "BATAL" ||
-    trx.status === "EXPIRED" ||
-    trx.status === "DITOLAK" ||
-    (trx.status === "MENUNGGU_PEMBAYARAN" &&
-      trx.expired_at &&
-      new Date(trx.expired_at).getTime() < Date.now());
+    isStale =
+      !trx ||
+      trx.status === "BATAL" ||
+      trx.status === "EXPIRED" ||
+      trx.status === "DITOLAK" ||
+      (trx.status === "MENUNGGU_PEMBAYARAN" &&
+        trx.expired_at &&
+        new Date(trx.expired_at).getTime() < Date.now());
+  }
 
   if (isStale) {
-    await supabase
+    const { data: deleted } = await supabase
       .from("voucher_claims")
-      .update({ status: "CLAIMED", transaction_id: null, used_at: null })
-      .eq("id", claim.id);
-    return "CLAIMED";
+      .delete()
+      .eq("id", claim.id)
+      .eq("status", "RESERVED")
+      .select("voucher_code");
+    if (deleted && deleted.length > 0 && deleted[0].voucher_code) {
+      const code = String(deleted[0].voucher_code);
+      const { data: v } = await supabase
+        .from("vouchers")
+        .select("used_count")
+        .eq("code", code)
+        .maybeSingle();
+      await supabase
+        .from("vouchers")
+        .update({ used_count: Math.max(0, Number(v?.used_count || 0) - 1) })
+        .eq("code", code);
+    }
+    return "RELEASED";
   }
 
   return "RESERVED";
@@ -524,6 +544,7 @@ export async function claimVoucher(
   reward: number;
   maxDiscount: number | null;
   minPurchase: number | null;
+  remainingQuota: number;
   expiresAt: string | null;
   newBalance: number;
 }> {
@@ -540,10 +561,11 @@ export async function claimVoucher(
     const maxDiscRaw = Number(row?.max_discount || 0);
     let expiresAt: string | null = null;
     let minPurchase: number | null = null;
+    let remainingQuota = 0;
     if (row?.ok && voucherType === "DISCOUNT_PERCENT") {
       const { data: vMeta } = await supabase
         .from("vouchers")
-        .select("expires_at, min_purchase")
+        .select("expires_at, min_purchase, max_uses, used_count")
         .eq("code", cleanCode)
         .maybeSingle();
       expiresAt = vMeta?.expires_at ? String(vMeta.expires_at) : null;
@@ -551,6 +573,10 @@ export async function claimVoucher(
         vMeta?.min_purchase != null && Number(vMeta.min_purchase) > 0
           ? Number(vMeta.min_purchase)
           : null;
+      remainingQuota = Math.max(
+        0,
+        Number(vMeta?.max_uses || 0) - Number(vMeta?.used_count || 0)
+      );
     }
     return {
       ok: Boolean(row?.ok),
@@ -559,14 +585,14 @@ export async function claimVoucher(
       reward: Number(row?.reward || 0),
       maxDiscount: maxDiscRaw > 0 ? maxDiscRaw : null,
       minPurchase,
+      remainingQuota,
       expiresAt,
-      newBalance: Number(row?.new_balance || 0),
+      newBalance: voucherType === "BALANCE" ? Number(row?.new_balance || 0) : 0,
     };
   }
 
   console.error("RPC claim_voucher_v2 fallback:", error.message);
 
-  // Fallback jika RPC v3 belum dijalankan / belum ter-cache
   const { data: v, error: vErr } = await supabase
     .from("vouchers")
     .select("*")
@@ -590,6 +616,7 @@ export async function claimVoucher(
       reward: 0,
       maxDiscount: null,
       minPurchase: null,
+      remainingQuota: 0,
       expiresAt: null,
       newBalance: 0,
     };
@@ -602,6 +629,7 @@ export async function claimVoucher(
       reward: 0,
       maxDiscount: null,
       minPurchase: null,
+      remainingQuota: 0,
       expiresAt,
       newBalance: 0,
     };
@@ -614,45 +642,46 @@ export async function claimVoucher(
       reward: 0,
       maxDiscount: null,
       minPurchase: null,
+      remainingQuota: 0,
       expiresAt,
       newBalance: 0,
     };
   }
 
+  // Voucher diskon persen: khusus checkout, TIDAK memakan kuota di /voucher
   if (voucherType === "DISCOUNT_PERCENT") {
-    const { error: claimErr } = await supabase.from("voucher_claims").insert({
-      voucher_code: cleanCode,
-      user_id: userId,
-      status: "CLAIMED",
-    });
-    if (claimErr) {
+    const { data: usedClaim } = await supabase
+      .from("voucher_claims")
+      .select("id")
+      .eq("voucher_code", cleanCode)
+      .eq("user_id", userId)
+      .eq("status", "USED")
+      .maybeSingle();
+
+    if (usedClaim) {
       return {
         ok: false,
-        reason: "Anda sudah pernah mengklaim kode voucher ini.",
+        reason: "Anda sudah pernah menggunakan kode diskon ini.",
         voucherType,
         reward: 0,
         maxDiscount,
         minPurchase,
+        remainingQuota: 0,
         expiresAt,
         newBalance: 0,
       };
     }
 
-    await supabase
-      .from("vouchers")
-      .update({ used_count: Number(v.used_count) + 1 })
-      .eq("code", cleanCode);
-
-    const bal = await getUserBalance(userId);
     return {
       ok: true,
-      reason: "OK",
+      reason: "CHECKOUT_ONLY",
       voucherType,
       reward: Number(v.reward_amount),
       maxDiscount,
       minPurchase,
+      remainingQuota: Math.max(0, Number(v.max_uses) - Number(v.used_count)),
       expiresAt,
-      newBalance: bal,
+      newBalance: 0,
     };
   }
 
@@ -665,6 +694,7 @@ export async function claimVoucher(
     reward: legacyRes.reward,
     maxDiscount: null,
     minPurchase: null,
+    remainingQuota: 0,
     expiresAt,
     newBalance: legacyRes.newBalance,
   };
@@ -837,7 +867,7 @@ export async function previewDiscountVoucherForUser(
 
   const { data: claim } = await supabase
     .from("voucher_claims")
-    .select("id, status, transaction_id")
+    .select("id, status, transaction_id, claimed_at")
     .eq("voucher_code", cleanCode)
     .eq("user_id", userId)
     .maybeSingle();
@@ -855,8 +885,20 @@ export async function previewDiscountVoucherForUser(
       };
     }
     isClaimed = status === "CLAIMED";
-  } else if (Number(v.used_count) >= Number(v.max_uses)) {
-    return { ok: false, reason: "Kuota kode voucher diskon sudah habis." };
+  }
+
+  if (!isClaimed) {
+    // Re-read fresh used_count setelah kemungkinan release stale claim
+    const { data: freshV } = await supabase
+      .from("vouchers")
+      .select("used_count, max_uses")
+      .eq("code", cleanCode)
+      .maybeSingle();
+    const usedCnt = Number(freshV?.used_count ?? v.used_count);
+    const maxUses = Number(freshV?.max_uses ?? v.max_uses);
+    if (usedCnt >= maxUses) {
+      return { ok: false, reason: "Kuota kode voucher diskon sudah habis." };
+    }
   }
 
   const maxDisc = v.max_discount != null && Number(v.max_discount) > 0 ? Number(v.max_discount) : null;
@@ -997,7 +1039,7 @@ export async function linkDiscountVoucherToTransaction(
 export async function releaseDiscountVoucher(
   code: string,
   userId: number,
-  rollbackNewClaim = false
+  rollbackNewClaim = true
 ): Promise<void> {
   const cleanCode = code.trim().toUpperCase();
   const { error } = await supabase.rpc("release_discount_voucher", {
@@ -1008,32 +1050,23 @@ export async function releaseDiscountVoucher(
   if (!error) return;
 
   console.error("RPC release_discount_voucher fallback:", error.message);
-  if (rollbackNewClaim) {
-    const { data: deleted } = await supabase
-      .from("voucher_claims")
-      .delete()
-      .eq("voucher_code", cleanCode)
-      .eq("user_id", userId)
-      .in("status", ["RESERVED", "USED"])
-      .select("id");
-    if (deleted && deleted.length > 0) {
-      const { data: v } = await supabase
-        .from("vouchers")
-        .select("used_count")
-        .eq("code", cleanCode)
-        .maybeSingle();
-      await supabase
-        .from("vouchers")
-        .update({ used_count: Math.max(0, Number(v?.used_count || 0) - 1) })
-        .eq("code", cleanCode);
-    }
-  } else {
+  const { data: deleted } = await supabase
+    .from("voucher_claims")
+    .delete()
+    .eq("voucher_code", cleanCode)
+    .eq("user_id", userId)
+    .in("status", ["RESERVED", "USED"])
+    .select("id");
+  if (deleted && deleted.length > 0) {
+    const { data: v } = await supabase
+      .from("vouchers")
+      .select("used_count")
+      .eq("code", cleanCode)
+      .maybeSingle();
     await supabase
-      .from("voucher_claims")
-      .update({ status: "CLAIMED", used_at: null, transaction_id: null })
-      .eq("voucher_code", cleanCode)
-      .eq("user_id", userId)
-      .in("status", ["RESERVED", "USED"]);
+      .from("vouchers")
+      .update({ used_count: Math.max(0, Number(v?.used_count || 0) - 1) })
+      .eq("code", cleanCode);
   }
 }
 
@@ -1054,9 +1087,22 @@ export async function releaseDiscountVoucherByTrx(trxId: number): Promise<void> 
     p_trx_id: trxId,
   });
   if (!error) return;
-  await supabase
+  const { data: deleted } = await supabase
     .from("voucher_claims")
-    .update({ status: "CLAIMED", used_at: null, transaction_id: null })
+    .delete()
     .eq("transaction_id", trxId)
-    .eq("status", "RESERVED");
+    .eq("status", "RESERVED")
+    .select("voucher_code");
+  if (deleted && deleted.length > 0 && deleted[0].voucher_code) {
+    const code = String(deleted[0].voucher_code);
+    const { data: v } = await supabase
+      .from("vouchers")
+      .select("used_count")
+      .eq("code", code)
+      .maybeSingle();
+    await supabase
+      .from("vouchers")
+      .update({ used_count: Math.max(0, Number(v?.used_count || 0) - 1) })
+      .eq("code", code);
+  }
 }

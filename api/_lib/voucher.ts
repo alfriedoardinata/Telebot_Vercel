@@ -4,7 +4,6 @@ import {
   claimVoucher,
   clearUserState,
   ensureUser,
-  getUserActiveDiscountVouchers,
   setUserState,
   supabase,
   UserState,
@@ -77,28 +76,19 @@ export async function processVoucherClaim(ctx: Context, rawCode: string): Promis
   if (res.voucherType === "DISCOUNT_PERCENT") {
     const discLabel = formatDiscountLabel(res.reward, res.maxDiscount, res.minPurchase);
     await ctx.reply(
-      "🎉 <b>VOUCHER DISKON BERHASIL DIKLAIM!</b>\n" +
+      "🏷️ <b>KODE VOUCHER DISKON BELANJA</b>\n" +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
         `🎟️ <b>Kode:</b> <code>${escapeHtml(code)}</code>\n` +
-        `🏷️ <b>Potongan:</b> <b>${escapeHtml(discLabel)}</b>\n` +
+        `🔖 <b>Potongan:</b> <b>${escapeHtml(discLabel)}</b>\n` +
+        `👥 <b>Sisa Kuota:</b> ${res.remainingQuota} pembeli lagi\n` +
         (res.expiresAt ? `⏳ <b>Berlaku Hingga:</b> ${formatWib(res.expiresAt)}\n` : "") +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
-        "✅ Voucher tersimpan di akun Anda dan akan <b>otomatis terpasang</b> saat checkout produk" +
-        (res.minPurchase ? ` (minimal belanja ${formatRupiah(res.minPurchase)})` : "") +
-        "!",
+        "ℹ️ <b>Voucher diskon khusus dipakai langsung saat pembelian</b> <i>(siapa cepat bayar, dia dapat — kuota hanya berkurang saat checkout)</i>.\n\n" +
+        "📌 <b>Cara pakai:</b>\n" +
+        "1. Klik <b>🛍️ Beli Produk Sekarang</b> di bawah & pilih produk.\n" +
+        `2. Di layar Checkout, tekan <b>🎟️ Pakai Kode Diskon</b> lalu ketik <code>${escapeHtml(code)}</code>.`,
       { parse_mode: "HTML", reply_markup: kb }
     );
-
-    try {
-      await ctx.api.sendMessage(
-        ADMIN_ID,
-        `🎟️ <b>VOUCHER DISKON DIKLAIM!</b>\n\n` +
-          `👤 <b>User:</b> ${escapeHtml(ctx.from.first_name || "User")} (@${ctx.from.username || "-"} | <code>${ctx.from.id}</code>)\n` +
-          `🏷️ <b>Kode:</b> <code>${escapeHtml(code)}</code>\n` +
-          `🔖 <b>Potongan:</b> ${escapeHtml(discLabel)}`,
-        { parse_mode: "HTML" }
-      );
-    } catch {}
     return;
   }
 
@@ -332,30 +322,13 @@ export async function handleVoucherStateInput(
   return false;
 }
 
-async function buildVoucherPromptText(userId: number): Promise<string> {
-  const activeDiscounts = await getUserActiveDiscountVouchers(userId);
-  let activeSection = "";
-  if (activeDiscounts.length > 0) {
-    activeSection =
-      "\n\n🎫 <b>Voucher Diskon Aktif di Akun Anda:</b>\n" +
-      activeDiscounts
-        .map(
-          (v) =>
-            `• <code>${escapeHtml(v.code)}</code> — ${escapeHtml(formatDiscountLabel(v.discountPercent, v.maxDiscount, v.minPurchase))}` +
-            (v.expiresAt ? ` <i>(s/d ${formatWib(v.expiresAt)})</i>` : "")
-        )
-        .join("\n") +
-      "\n<i>(Otomatis terpasang saat checkout produk!)</i>";
-  }
-
+async function buildVoucherPromptText(_userId: number): Promise<string> {
   return (
     "🎟️ <b>KLAIM KODE VOUCHER / PROMO</b>\n" +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
-    "Ketik kode voucher yang Anda miliki (contoh: <code>DISKON20</code> atau <code>GAJIAN</code>):\n\n" +
-    "• <b>Voucher Bonus Saldo</b> → saldo langsung masuk.\n" +
-    "• <b>Voucher Diskon (%)</b> → tersimpan di akun & otomatis memotong harga saat checkout.\n\n" +
-    "<i>Shortcut cepat:</i> <code>/voucher KODE</code>" +
-    activeSection
+    "• <b>Voucher Bonus Saldo:</b> ketik kodenya di sini (contoh: <code>GAJIAN</code>) agar saldo langsung masuk.\n" +
+    "• <b>Voucher Diskon (%):</b> digunakan <b>langsung di layar Checkout</b> saat membeli produk (klik tombol <b>🎟️ Pakai Kode Diskon</b> — kuota hanya untuk pembeli).\n\n" +
+    "<i>Shortcut cepat:</i> <code>/voucher KODE</code>"
   );
 }
 
@@ -439,13 +412,14 @@ export function registerVoucherHandlers(bot: Bot): void {
 
     const promoText = isDiscount
       ? `🎉 PROMO DISKON SPESIAL TOKO TUMBAL!\n\n` +
-        `🎟️ Kode Voucher: ${v.code}\n` +
+        `🎟️ Kode Diskon: ${v.code}\n` +
         `🏷️ Potongan: ${formatDiscountLabel(Number(v.reward_amount), maxDisc, minPurch)}\n` +
-        `👥 Kuota terbatas: ${remainingQuota} orang tercepat!\n` +
+        `👥 Kuota terbatas: ${remainingQuota} pembeli tercepat!\n` +
         (v.expires_at ? `⏳ Berlaku hingga: ${formatWib(v.expires_at)}\n` : "") +
-        `\nCara pakai:\n` +
-        `• Ketik /voucher ${v.code} untuk simpan ke akun (otomatis terpasang saat checkout), ATAU\n` +
-        `• Langsung masukkan kode ${v.code} di layar checkout produk!`
+        `\n📌 Cara pakai (khusus saat pembelian):\n` +
+        `1. Buka 🛍️ Katalog → pilih produk & jumlah.\n` +
+        `2. Di layar Checkout, tekan 🎟️ Pakai Kode Diskon lalu ketik ${v.code}.\n` +
+        `⚡ Siapa cepat bayar, dia dapat!`
       : `🎉 PROMO SPESIAL TOKO TUMBAL!\n\n` +
         `Klaim kode voucher: ${v.code}\n` +
         `🎁 Hadiah: Saldo GRATIS ${formatRupiah(Number(v.reward_amount))}\n` +

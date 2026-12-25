@@ -56,7 +56,7 @@ export async function fulfillPaidOrder(
         : await getUserBalance(Number(trx.user_id));
 
     if (trx.voucher_code) {
-      await releaseDiscountVoucher(String(trx.voucher_code), Number(trx.user_id), false);
+      await releaseDiscountVoucher(String(trx.voucher_code), Number(trx.user_id), true);
     } else {
       await releaseDiscountVoucherByTrx(Number(trx.id));
     }
@@ -69,7 +69,7 @@ export async function fulfillPaidOrder(
       .text("🎫 Buat Tiket Bantuan", "support_new");
 
     const voucherRestoreText = trx.voucher_code
-      ? `\n🎟️ Voucher diskon <code>${escapeHtml(String(trx.voucher_code))}</code> juga telah dikembalikan ke akun Anda.`
+      ? `\n🎟️ Kuota kode diskon <code>${escapeHtml(String(trx.voucher_code))}</code> telah dikembalikan dan masih bisa Anda gunakan lagi.`
       : "";
 
     try {
