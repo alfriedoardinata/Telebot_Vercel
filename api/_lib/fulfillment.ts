@@ -1,5 +1,6 @@
 import { Bot, InlineKeyboard, InputFile } from "grammy";
 import { ADMIN_ID, escapeHtml, formatRupiah } from "./config.js";
+import { buildBuyerAccountSummaryHtml } from "./cookieFormat.js";
 import {
   adminAddUserBalance,
   getUserBalance,
@@ -163,9 +164,11 @@ export async function fulfillPaidOrder(
       } catch {}
     }
 
-    const isiTeksFile = claimedItems.map((item: any) => String(item.account_data).trim()).join("\n");
+    const claimedLineList = claimedItems.map((item: any) => String(item.account_data).trim());
+    const isiTeksFile = claimedLineList.join("\n");
     const fileBuffer = Buffer.from(isiTeksFile, "utf-8");
     const namaFile = String(product.name || "produk").replace(/[^a-zA-Z0-9_-]+/g, "_");
+    const buyerAccountSummary = buildBuyerAccountSummaryHtml(claimedLineList, 5);
 
     const pesanPengiriman =
       "🎉 <b>PESANAN BERHASIL & LUNAS!</b>\n" +
@@ -176,6 +179,7 @@ export async function fulfillPaidOrder(
       `💳 <b>Metode:</b> ${paymentLabel}\n` +
       `💵 <b>Total:</b> ${formatRupiah(Number(trx.total_amount || trx.amount))}\n` +
       "━━━━━━━━━━━━━━━━━━━━━━\n" +
+      buyerAccountSummary +
       "✅ Berkas pesanan Anda terlampir di file <b>.txt</b> di atas. Terima kasih telah berbelanja!";
 
     const afterOrderKb = new InlineKeyboard()
@@ -200,7 +204,8 @@ export async function fulfillPaidOrder(
           `📦 <b>Produk:</b> ${escapeHtml(product.name)} × ${claimedItems.length}\n` +
           voucherDiscountLine +
           `💵 <b>Nominal:</b> ${formatRupiah(Number(trx.amount))}\n` +
-          `📊 <b>Sisa Stok:</b> ${remainingStock} item`,
+          `📊 <b>Sisa Stok:</b> ${remainingStock} item` +
+          (buyerAccountSummary ? `\n\n${buyerAccountSummary.trimEnd()}` : ""),
         { parse_mode: "HTML" }
       );
     } catch {}

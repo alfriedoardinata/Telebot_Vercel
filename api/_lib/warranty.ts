@@ -1,6 +1,12 @@
 import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
 import { ADMIN_ID, escapeHtml, formatRupiah, isAdmin } from "./config.js";
-import { extractShopeeUserId, formatCookieStockLines, summarizeUserIds } from "./cookieFormat.js";
+import {
+  buildBuyerAccountSummaryHtml,
+  enrichCookieStockLines,
+  extractShopeeUserId,
+  summarizeEnrichResult,
+  summarizeUserIds,
+} from "./cookieFormat.js";
 import { downloadTelegramTextFile } from "./admin.js";
 import {
   adminAddUserBalance,
@@ -166,6 +172,8 @@ async function fulfillWarrantyFromStock(
     .text("🛍️ Beli Lagi", "menu_katalog").primary()
     .text("🏠 Menu Utama", "menu_start");
 
+  const buyerAccountSummary = buildBuyerAccountSummaryHtml(lines, 5);
+
   try {
     await bot.api.sendDocument(targetUserId, new InputFile(fileBuffer, fileName), {
       caption:
@@ -174,6 +182,7 @@ async function fulfillWarrantyFromStock(
         `📦 <b>Produk:</b> ${escapeHtml(productName)}\n` +
         `🔢 <b>Jumlah Pengganti:</b> ${claimedItems.length} item\n` +
         "━━━━━━━━━━━━━━━━━━━━━━\n" +
+        buyerAccountSummary +
         "✅ Berkas pengganti garansi terlampir pada file <b>.txt</b> di atas. Terima kasih telah berbelanja!",
       parse_mode: "HTML",
       reply_markup: buyerKb,
@@ -544,11 +553,21 @@ export async function handleAdminClaimInput(
       return true;
     }
 
-    const { formattedLines, extractedUserIds } = formatCookieStockLines(rawContent.split(/\r?\n/));
+    void ctx.replyWithChatAction("typing").catch(() => {});
+    const enrich = await enrichCookieStockLines(rawContent.split(/\r?\n/), {
+      concurrency: 6,
+      timeoutMs: 6500,
+      maxTotalMs: 42000,
+      skipDead: true,
+    });
+    const formattedLines = enrich.formattedLines;
     if (formattedLines.length === 0) {
-      await ctx.reply("⚠️ Isi pengganti kosong. Kirim teks atau file .txt yang valid.", {
-        reply_markup: cancelKb,
-      });
+      await ctx.reply(
+        enrich.skippedDead.length > 0
+          ? `⚠️ Pengganti batal dikirim karena semua (${enrich.skippedDead.length}) cookie terdeteksi <b>Mati / Banned F02</b>.${summarizeEnrichResult(enrich)}`
+          : "⚠️ Isi pengganti kosong. Kirim teks atau file .txt yang valid.",
+        { parse_mode: "HTML", reply_markup: cancelKb }
+      );
       return true;
     }
 
@@ -556,6 +575,7 @@ export async function handleAdminClaimInput(
     const fileBuffer = Buffer.from(fileContent, "utf-8");
     const safeProd = productName.replace(/[^a-zA-Z0-9_-]+/g, "_");
     const fileName = `Garansi_${safeProd}_TRX${trxId}.txt`;
+    const buyerAccountSummary = buildBuyerAccountSummaryHtml(formattedLines, 5);
 
     const buyerKb = new InlineKeyboard()
       .text("🛍️ Beli Lagi", "menu_katalog").primary()
@@ -570,6 +590,7 @@ export async function handleAdminClaimInput(
           `📦 <b>Produk:</b> ${escapeHtml(productName)}\n` +
           `🔢 <b>Jumlah Pengganti:</b> ${formattedLines.length} item\n` +
           "━━━━━━━━━━━━━━━━━━━━━━\n" +
+          buyerAccountSummary +
           "✅ Berkas pengganti garansi terlampir pada file <b>.txt</b> di atas. Terima kasih telah berbelanja!",
         parse_mode: "HTML",
         reply_markup: buyerKb,
@@ -593,7 +614,7 @@ export async function handleAdminClaimInput(
         `👤 <b>ID Pembeli:</b> <code>${targetUserId}</code>\n` +
         `📦 <b>Produk:</b> ${escapeHtml(productName)}\n` +
         `📄 <b>Dikirim:</b> ${formattedLines.length} item (${escapeHtml(fileName)})` +
-        summarizeUserIds(extractedUserIds),
+        summarizeEnrichResult(enrich),
       { parse_mode: "HTML", reply_markup: adminDoneKb }
     );
     return true;

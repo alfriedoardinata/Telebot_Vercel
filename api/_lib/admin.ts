@@ -1,6 +1,12 @@
 import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
 import { BOT_TOKEN, escapeHtml, formatRupiah, isAdmin } from "./config.js";
-import { extractShopeeUserId, formatCookieStockLines, summarizeUserIds } from "./cookieFormat.js";
+import {
+  enrichCookieStockLines,
+  EnrichStockResult,
+  extractShopeeUserId,
+  parseFormattedStockLine,
+  summarizeEnrichResult,
+} from "./cookieFormat.js";
 import {
   adminAddUserBalance,
   adminDeductUserBalance,
@@ -323,14 +329,23 @@ async function addProductRecord(
 async function insertStockLines(
   productId: number,
   rawLines: string[]
-): Promise<{ added: number; totalStock: number; extractedUserIds: string[] }> {
-  const { formattedLines, extractedUserIds } = formatCookieStockLines(rawLines);
+): Promise<{ added: number; totalStock: number; enrich: EnrichStockResult }> {
+  const enrich = await enrichCookieStockLines(rawLines, {
+    concurrency: 6,
+    timeoutMs: 6500,
+    maxTotalMs: 42000,
+    skipDead: true,
+  });
 
-  if (formattedLines.length === 0) {
+  if (enrich.formattedLines.length === 0) {
+    if (enrich.skippedDead.length > 0) {
+      const totalStock = await syncProductStock(productId);
+      return { added: 0, totalStock, enrich };
+    }
     throw new Error("Tidak ada baris stok yang valid.");
   }
 
-  const rows = formattedLines.map((account_data) => ({
+  const rows = enrich.formattedLines.map((account_data) => ({
     product_id: productId,
     account_data,
     is_used: false,
@@ -344,7 +359,7 @@ async function insertStockLines(
   }
 
   const totalStock = await syncProductStock(productId);
-  return { added: formattedLines.length, totalStock, extractedUserIds };
+  return { added: enrich.formattedLines.length, totalStock, enrich };
 }
 
 export async function downloadTelegramTextFile(fileId: string, bot: Bot): Promise<string> {
@@ -441,16 +456,28 @@ async function clearAllProductStock(productId: number): Promise<{ removed: numbe
 
 function formatStockItemPreview(rawData: string): { shortBtn: string; lineHtml: string } {
   const trimmed = String(rawData || "").trim();
-  const uid = extractShopeeUserId(trimmed);
+  const parsed = parseFormattedStockLine(trimmed);
 
+  if (parsed.username && parsed.phone) {
+    const shortBtn =
+      parsed.username.length > 14 ? `${parsed.username.slice(0, 13)}…` : parsed.username;
+    const hpText =
+      parsed.phone === "TANPA_HP" ? "<i>Tanpa HP</i>" : `<code>${escapeHtml(parsed.phone)}</code>`;
+    return {
+      shortBtn,
+      lineHtml: `<code>${escapeHtml(parsed.username)}</code> | ${hpText}`,
+    };
+  }
+
+  const uid = parsed.userId || extractShopeeUserId(trimmed);
   if (uid) {
-    // Ambil potongan data setelah pemisah "|" jika sudah berformat "userid | cookie"
     const pipeIdx = trimmed.indexOf("|");
     const rest = pipeIdx !== -1 ? trimmed.slice(pipeIdx + 1).trim() : trimmed;
     const snippet = rest.length > 22 ? `${rest.slice(0, 22)}…` : rest;
+    const label = parsed.username || uid;
     return {
-      shortBtn: uid.length > 14 ? `${uid.slice(0, 13)}…` : uid,
-      lineHtml: `<code>${escapeHtml(uid)}</code> | <code>${escapeHtml(snippet)}</code>`,
+      shortBtn: label.length > 14 ? `${label.slice(0, 13)}…` : label,
+      lineHtml: `<code>${escapeHtml(label)}</code> | <code>${escapeHtml(snippet)}</code>`,
     };
   }
 
@@ -1284,8 +1311,9 @@ export async function handleAdminStateInput(
       }
 
       try {
+        void ctx.replyWithChatAction("typing").catch(() => {});
         const lines = rawContent.split(/\r?\n/);
-        const { added, totalStock, extractedUserIds } = await insertStockLines(product.id, lines);
+        const { added, totalStock, enrich } = await insertStockLines(product.id, lines);
         await clearUserState(ctx.from.id);
 
         const restockNotifyOn = await getRestockNotifyEnabled();
@@ -1297,14 +1325,21 @@ export async function handleAdminStateInput(
           kb.row().text("📣 Kirim Notif Stok Ini Sekarang", `adm_notify_restock_${product.id}_${added}`).success();
         }
 
+        const headerTitle =
+          added > 0
+            ? "✅ <b>STOK BERHASIL DITAMBAHKAN!</b>\n"
+            : "⚠️ <b>TIDAK ADA STOK YANG MASUK!</b>\n";
+
         await ctx.reply(
-          "✅ <b>STOK BERHASIL DITAMBAHKAN!</b>\n" +
+          headerTitle +
             "━━━━━━━━━━━━━━━━━━━━━━\n" +
             `📦 <b>Produk:</b> ${escapeHtml(product.name)} (#${product.id})\n` +
             `➕ <b>Ditambahkan:</b> ${added} item\n` +
             `📊 <b>Total Stok Aktif Sekarang:</b> <b>${totalStock} item</b>` +
-            summarizeUserIds(extractedUserIds) +
-            `\n🔔 <b>Notif Otomatis:</b> ${restockNotifyOn ? "ON (sedang mengirim ke user...)" : "OFF"}`,
+            summarizeEnrichResult(enrich) +
+            (added > 0
+              ? `\n🔔 <b>Notif Otomatis:</b> ${restockNotifyOn ? "ON (sedang mengirim ke user...)" : "OFF"}`
+              : ""),
           { parse_mode: "HTML", reply_markup: kb }
         );
 
@@ -1859,14 +1894,17 @@ export function registerAdminHandlers(bot: Bot): void {
       return ctx.reply("⚠️ Produk dengan ID tersebut tidak ditemukan.");
     }
     try {
-      const { added, totalStock, extractedUserIds } = await insertStockLines(product.id, lines);
+      void ctx.replyWithChatAction("typing").catch(() => {});
+      const { added, totalStock, enrich } = await insertStockLines(product.id, lines);
       const restockNotifyOn = await getRestockNotifyEnabled();
       const kb = !restockNotifyOn && added > 0
         ? new InlineKeyboard().text("📣 Kirim Notif Stok Ini Sekarang", `adm_notify_restock_${product.id}_${added}`).success()
         : undefined;
       await ctx.reply(
-        `✅ Berhasil tambah <b>${added} stok</b> ke <b>${escapeHtml(product.name)}</b>.\n📊 Total stok aktif sekarang: <b>${totalStock} item</b>.` +
-          summarizeUserIds(extractedUserIds),
+        (added > 0
+          ? `✅ Berhasil tambah <b>${added} stok</b> ke <b>${escapeHtml(product.name)}</b>.\n📊 Total stok aktif sekarang: <b>${totalStock} item</b>.`
+          : `⚠️ <b>0 stok ditambahkan</b> ke <b>${escapeHtml(product.name)}</b> (stok aktif tetap <b>${totalStock} item</b>).`) +
+          summarizeEnrichResult(enrich),
         { parse_mode: "HTML", reply_markup: kb }
       );
       if (restockNotifyOn && added > 0) {
@@ -2007,15 +2045,18 @@ export function registerAdminHandlers(bot: Bot): void {
         return;
       }
       try {
+        void ctx.replyWithChatAction("typing").catch(() => {});
         const content = await downloadTelegramTextFile(ctx.message.document.file_id, bot);
-        const { added, totalStock, extractedUserIds } = await insertStockLines(product.id, content.split(/\r?\n/));
+        const { added, totalStock, enrich } = await insertStockLines(product.id, content.split(/\r?\n/));
         const restockNotifyOn = await getRestockNotifyEnabled();
         const kb = !restockNotifyOn && added > 0
           ? new InlineKeyboard().text("📣 Kirim Notif Stok Ini Sekarang", `adm_notify_restock_${product.id}_${added}`).success()
           : undefined;
         await ctx.reply(
-          `✅ File berhasil dibaca! Ditambahkan <b>${added} stok</b> ke <b>${escapeHtml(product.name)}</b>.\n📊 Total stok sekarang: <b>${totalStock} item</b>.` +
-            summarizeUserIds(extractedUserIds),
+          (added > 0
+            ? `✅ File berhasil dibaca! Ditambahkan <b>${added} stok</b> ke <b>${escapeHtml(product.name)}</b>.\n📊 Total stok sekarang: <b>${totalStock} item</b>.`
+            : `⚠️ File dibaca, tetapi <b>0 stok ditambahkan</b> ke <b>${escapeHtml(product.name)}</b> (stok aktif tetap <b>${totalStock} item</b>).`) +
+            summarizeEnrichResult(enrich),
           { parse_mode: "HTML", reply_markup: kb }
         );
         if (restockNotifyOn && added > 0) {
@@ -2204,7 +2245,7 @@ export function registerAdminHandlers(bot: Bot): void {
         "Kirim stok dengan salah satu cara:\n" +
         "1. <b>Paste teks langsung</b> (1 baris = 1 item akun/cookie)\n" +
         "2. <b>Upload file .txt</b> langsung ke chat ini\n\n" +
-        "<i>Stok akan langsung tersimpan ke database dan angka katalog otomatis ter-update!</i>",
+        "🔍 <i>Khusus cookie Shopee: bot otomatis mendeteksi <b>username &amp; nomor HP</b> (format <code>username | no_hp | cookie</code>) dan otomatis melewati cookie mati / F02!</i>",
       { parse_mode: "HTML", reply_markup: kb }
     );
   });
